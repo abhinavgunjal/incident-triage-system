@@ -32,7 +32,7 @@ def test_generate_all_scenarios_emits_chronological_valid_records() -> None:
     assert len(manifest["scenarios"]) == 5
 
     timestamps = [datetime.fromisoformat(e.occurred_at.replace("Z", "+00:00")) for e in events]
-    assert timestamps == sorted(timestamps)
+    assert all(timestamps[i] < timestamps[i + 1] for i in range(len(timestamps) - 1))
 
     for event in events:
         payload = event.to_dict()

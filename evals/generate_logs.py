@@ -164,6 +164,18 @@ def _make_event(
     )
 
 
+class _TimelineCursor:
+    """Monotonic UTC timestamp generator for ordered synthetic events."""
+
+    def __init__(self, start_time: datetime) -> None:
+        self._current = start_time
+
+    def advance(self, seconds: int) -> datetime:
+        ts = self._current
+        self._current = self._current + timedelta(seconds=seconds)
+        return ts
+
+
 def _build_db_pool_exhaustion(
     count: int,
     start_time: datetime,
@@ -172,14 +184,12 @@ def _build_db_pool_exhaustion(
     """Emit PostgreSQL asyncpg connection pool saturation scenario."""
     baseline, precursor, burst = _split_phase_counts(count)
     events: list[SyntheticLogEvent] = []
-    idx = 0
+    clock = _TimelineCursor(start_time)
 
     for _ in range(baseline):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="checkout-api",
                 level="INFO",
                 rng=rng,
@@ -197,12 +207,10 @@ def _build_db_pool_exhaustion(
         )
 
     for step in range(precursor):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         wait_ms = 1800 + step * 650 + rng.randint(10, 120)
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="checkout-api",
                 level="WARN",
                 rng=rng,
@@ -233,11 +241,9 @@ def _build_db_pool_exhaustion(
         "TimeoutError: PoolTimeoutError: 20/20 connections active, 47 waiters"
     )
     for step in range(burst):
-        ts = start_time + timedelta(seconds=idx * 2 + 1)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(2),
                 service="checkout-api",
                 level="FATAL" if step == burst - 1 else "ERROR",
                 rng=rng,
@@ -272,15 +278,13 @@ def _build_redis_oom(
     baseline, precursor, burst = _split_phase_counts(count)
     max_bytes = 268_435_456
     events: list[SyntheticLogEvent] = []
-    idx = 0
+    clock = _TimelineCursor(start_time)
 
     for _ in range(baseline):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         used_bytes = rng.randint(168_000_000, 198_000_000)
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="session-gateway",
                 level="INFO",
                 rng=rng,
@@ -298,12 +302,10 @@ def _build_redis_oom(
         )
 
     for step in range(precursor):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         pct = min(99.4, 93.2 + step * 1.9)
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="session-gateway",
                 level="WARN",
                 rng=rng,
@@ -332,11 +334,9 @@ def _build_redis_oom(
         "redis.exceptions.ResponseError: OOM command not allowed when used memory > 'maxmemory'."
     )
     for step in range(burst):
-        ts = start_time + timedelta(seconds=idx * 2 + 1)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(2),
                 service="session-gateway",
                 level="FATAL" if step == burst - 1 else "ERROR",
                 rng=rng,
@@ -369,14 +369,12 @@ def _build_bad_deploy_502(
     """Emit bad deployment rollout causing worker crashes and upstream 502 spike."""
     baseline, precursor, burst = _split_phase_counts(count)
     events: list[SyntheticLogEvent] = []
-    idx = 0
+    clock = _TimelineCursor(start_time)
 
     for _ in range(baseline):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="edge-proxy",
                 level="INFO",
                 rng=rng,
@@ -392,12 +390,10 @@ def _build_bad_deploy_502(
         )
 
     for step in range(precursor):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         if step == 0:
             events.append(
                 _make_event(
-                    ts=ts,
+                    ts=clock.advance(4),
                     service="catalog-service",
                     level="INFO",
                     rng=rng,
@@ -416,7 +412,7 @@ def _build_bad_deploy_502(
         else:
             events.append(
                 _make_event(
-                    ts=ts,
+                    ts=clock.advance(4),
                     service="catalog-service",
                     level="WARN",
                     rng=rng,
@@ -436,13 +432,11 @@ def _build_bad_deploy_502(
         "ImportError: cannot import name 'CatalogItemV2' from 'catalog.schemas'"
     )
     for step in range(burst):
-        ts = start_time + timedelta(seconds=idx * 2 + 1)
-        idx += 1
         corr_trace = _seeded_id(rng, "tr")
         if step == 0:
             events.append(
                 _make_event(
-                    ts=ts,
+                    ts=clock.advance(2),
                     service="catalog-service",
                     level="FATAL",
                     rng=rng,
@@ -464,7 +458,7 @@ def _build_bad_deploy_502(
         else:
             events.append(
                 _make_event(
-                    ts=ts,
+                    ts=clock.advance(2),
                     service="edge-proxy",
                     level="ERROR",
                     rng=rng,
@@ -500,14 +494,12 @@ def _build_dns_timeout(
     """Emit cluster DNS resolver timeout scenario with healthy local health checks."""
     baseline, precursor, burst = _split_phase_counts(count)
     events: list[SyntheticLogEvent] = []
-    idx = 0
+    clock = _TimelineCursor(start_time)
 
     for _ in range(baseline):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="payment-worker",
                 level="INFO",
                 rng=rng,
@@ -523,11 +515,9 @@ def _build_dns_timeout(
         )
 
     for step in range(precursor):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="payment-worker",
                 level="WARN",
                 rng=rng,
@@ -554,11 +544,9 @@ def _build_dns_timeout(
         "httpx.ConnectTimeout: socket.gaierror: [Errno -3] Temporary failure in name resolution"
     )
     for step in range(burst):
-        ts = start_time + timedelta(seconds=idx * 2 + 1)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(2),
                 service="payment-worker",
                 level="ERROR",
                 rng=rng,
@@ -589,14 +577,12 @@ def _build_decoy_anomaly(
     """Emit ambiguous unsolvable decoy scenario to test deterministic escalation."""
     baseline, precursor, burst = _split_phase_counts(count)
     events: list[SyntheticLogEvent] = []
-    idx = 0
+    clock = _TimelineCursor(start_time)
 
     for _ in range(baseline):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="telemetry-ingestor",
                 level="INFO",
                 rng=rng,
@@ -618,12 +604,10 @@ def _build_decoy_anomaly(
         ("WARN", "Minor jitter observed on auxiliary bus ch-9 (latency_ms=412)"),
     )
     for step in range(precursor):
-        ts = start_time + timedelta(seconds=idx * 4)
-        idx += 1
         level, msg = red_herrings[step % len(red_herrings)]
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(4),
                 service="telemetry-ingestor",
                 level=level,
                 rng=rng,
@@ -639,11 +623,9 @@ def _build_decoy_anomaly(
         )
 
     for step in range(burst):
-        ts = start_time + timedelta(seconds=idx * 5 + 2)
-        idx += 1
         events.append(
             _make_event(
-                ts=ts,
+                ts=clock.advance(5),
                 service="telemetry-ingestor",
                 level="ERROR",
                 rng=rng,
