@@ -15,6 +15,8 @@ from google import genai
 from google.genai import types
 
 from backend.app.api.ingest import router as ingest_router
+from backend.app.api.simulate import router as simulate_router
+from backend.app.api.stream import router as stream_router
 from backend.app.api.triage import router as triage_router
 from backend.app.config import Settings, get_settings
 from backend.app.models.incident import HealthResponse
@@ -143,5 +145,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     app.include_router(ingest_router, prefix="/api/v1")
+    app.include_router(simulate_router, prefix="/api/v1")
+    app.include_router(stream_router, prefix="/api/v1")
     app.include_router(triage_router, prefix="/api/v1")
     return app

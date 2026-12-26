@@ -75,4 +75,26 @@
 - **Decision**: Normalize confidence in `[0.0, 1.0]` by combining top vector cosine similarity (`0.75`), FTS hit corroboration (`0.15`), and normalized RRF score (`0.10`), and require grounded citations in `RCAReport`. Whenever confidence falls below `0.65` or evidence is ungrounded/contradictory, route deterministically to `escalate_fallback` (`status='escalated'`, `fallback_reason='Insufficient Evidence - Escalate'`).
 - **Consequences**: Decoy anomalies with no matching runbook fail the confidence gate before calling Gemini, avoiding hallucinated root causes.
 
+## ADR-011: Server-Sent Events (SSE) with Short-Lock Claim and Terminal Replay
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Triage updates flow unidirectionally from the backend LangGraph workflow to the dashboard, and re-opening a completed incident should not re-trigger expensive Gemini calls. Holding a PostgreSQL `FOR UPDATE` transaction across LLM or SSE network streaming would also risk pool exhaustion and deadlocks.
+- **Decision**: Expose `GET /api/v1/incidents/{incident_id}/stream` via FastAPI `StreamingResponse` (`text/event-stream`) backed by LangGraph `astream(..., stream_mode="updates")`. Claim the incident in a short upfront transaction (`open` -> `triaging`, inserting the `running` `triage_runs` row and committing immediately before streaming), emit periodic `: keepalive` frames via an `asyncio.Queue`, shield final DB persistence on `CancelledError`/disconnect, and replay completed/escalated runs directly from PostgreSQL without calling Gemini.
+- **Consequences**: Standard HTTP compatibility across proxies/CDNs (`X-Accel-Buffering: no`), zero long-held database locks during LLM execution, and immediate zero-cost replay for completed incidents.
+
+## ADR-012: Two-Mode Synthetic Evaluation Harness with Free-Tier Pacing
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Measuring whether Hybrid RRF + bounded MCP diagnostics actually outperform naive RAG requires an apples-to-apples benchmark across both solvable outages and the unsolvable decoy scenario, without hitting free-tier Gemini RPM limits.
+- **Decision**: Build `evals/run_eval.py` running 15 evaluations (3 seeds x 5 scenarios) per mode (`baseline_vector_only` with zero FTS and zero MCP calls vs `hybrid_mcp_agent`) supporting offline `--mode mock` (CI) and `--mode live` (Neon + Gemini with `--delay-seconds` defaulting to `2.0`s).
+- **Consequences**: Reproducible CI checks plus real benchmark generation into `evals/results/latest_benchmark.md`.
+
+## ADR-013: Single-Worker Non-Root Container Configuration for 512MB Free-Tier RAM
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Free-tier PaaS hosts (such as Render free tier) provide 512MB RAM, where multi-worker Uvicorn processes risk OOM kills when combined with LangGraph/Gemini/asyncpg memory overhead.
+- **Decision**: Package a non-root `python:3.11-slim` `Dockerfile` and `render.yaml` running a single async Uvicorn worker (`--factory --workers 1`) backed by `/healthz`.
+- **Consequences**: Predictable memory footprint under 512MB while still handling concurrent async I/O cleanly via FastAPI's event loop.
+
+
 

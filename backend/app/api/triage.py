@@ -8,7 +8,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from google import genai
 from google.genai import types
 
@@ -22,6 +22,8 @@ from backend.app.config import Settings
 from backend.app.models.triage import (
     EvidenceCitation,
     IncidentDetailResponse,
+    IncidentListItem,
+    IncidentListResponse,
     TimelineEvent,
     TriageRunResponse,
 )
@@ -71,6 +73,41 @@ FROM triage_runs
 WHERE incident_id = $1
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
+"""
+
+SELECT_RECENT_INCIDENTS_SQL = """
+SELECT
+    i.id,
+    i.fingerprint,
+    i.title,
+    i.service,
+    i.environment,
+    i.severity,
+    i.status,
+    i.event_count,
+    i.first_seen_at,
+    i.last_seen_at,
+    i.created_at,
+    tr.status AS latest_triage_status,
+    tr.root_cause AS latest_root_cause,
+    tr.fallback_reason AS latest_fallback_reason,
+    tr.tool_calls_count AS latest_tool_calls_count,
+    tr.retrieval_confidence AS latest_retrieval_confidence
+FROM incidents i
+LEFT JOIN LATERAL (
+    SELECT
+        status,
+        root_cause,
+        fallback_reason,
+        tool_calls_count,
+        retrieval_confidence
+    FROM triage_runs
+    WHERE incident_id = i.id
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+) tr ON TRUE
+ORDER BY i.created_at DESC, i.id DESC
+LIMIT $1;
 """
 
 
@@ -137,6 +174,53 @@ async def get_agent_dependencies(
         mcp_server=mcp_server,
         gemini_client=gemini_client,
     )
+
+
+@router.get(
+    "/incidents",
+    response_model=IncidentListResponse,
+    responses={
+        503: {"description": "Database temporarily unavailable."},
+    },
+)
+async def list_incidents(
+    pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> IncidentListResponse:
+    """List recent incidents newest-first with their latest triage summary."""
+    async with pool.acquire(timeout=5.0) as conn:
+        rows = await conn.fetch(SELECT_RECENT_INCIDENTS_SQL, limit)
+
+    items = [
+        IncidentListItem(
+            id=row["id"],
+            fingerprint=row["fingerprint"],
+            title=row["title"],
+            service=row["service"],
+            environment=row["environment"],
+            severity=row["severity"],
+            status=row["status"],
+            event_count=int(row["event_count"]),
+            first_seen_at=row["first_seen_at"],
+            last_seen_at=row["last_seen_at"],
+            created_at=row["created_at"],
+            latest_triage_status=row["latest_triage_status"],
+            latest_root_cause=row["latest_root_cause"],
+            latest_fallback_reason=row["latest_fallback_reason"],
+            latest_tool_calls_count=(
+                int(row["latest_tool_calls_count"])
+                if row["latest_tool_calls_count"] is not None
+                else None
+            ),
+            latest_retrieval_confidence=(
+                float(row["latest_retrieval_confidence"])
+                if row["latest_retrieval_confidence"] is not None
+                else None
+            ),
+        )
+        for row in rows
+    ]
+    return IncidentListResponse(count=len(items), incidents=items)
 
 
 @router.post(

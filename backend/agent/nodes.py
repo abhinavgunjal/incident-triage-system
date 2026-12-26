@@ -178,9 +178,11 @@ def _has_grounded_citations(report: RCAReport, state: TriageState) -> bool:
         title = str(chunk.get("title", "")).strip().lower()
         source_path = str(chunk.get("source_path", "")).strip().lower()
         if title:
-            runbooks_by_ref[title] = content_norm
+            runbooks_by_ref[title] = f"{runbooks_by_ref.get(title, '')} {content_norm}".strip()
         if source_path:
-            runbooks_by_ref[source_path] = content_norm
+            runbooks_by_ref[source_path] = (
+                f"{runbooks_by_ref.get(source_path, '')} {content_norm}".strip()
+            )
 
     tools_by_name: dict[str, str] = {}
     for rec in state.get("tool_history", []):

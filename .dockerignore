@@ -1,0 +1,13 @@
+.git
+.venv
+.env
+.agents
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+*.egg-info
+.coverage
+evals/results
+node_modules
+.next

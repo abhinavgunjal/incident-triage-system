@@ -1,4 +1,4 @@
-"""Pydantic v2 schemas for triage execution, timeline events, and incident details."""
+"""Pydantic v2 schemas for triage execution, timeline events, simulation, and incident details."""
 
 from __future__ import annotations
 
@@ -26,6 +26,14 @@ TriageRunStatus = Literal[
     "escalated",
     "failed",
     "timed_out",
+]
+
+ScenarioName = Literal[
+    "db_pool_exhaustion",
+    "redis_oom",
+    "bad_deploy_502",
+    "dns_timeout",
+    "decoy_anomaly",
 ]
 
 
@@ -84,3 +92,40 @@ class IncidentDetailResponse(BaseModel):
     updated_at: datetime
     latest_triage_run: TriageRunResponse | None = None
     timeline_events: list[TimelineEvent] = Field(default_factory=list)
+
+
+class IncidentListItem(BaseModel):
+    """Compact summary row returned by GET /api/v1/incidents."""
+
+    id: UUID
+    fingerprint: str
+    title: str
+    service: str
+    environment: str
+    severity: IncidentSeverity
+    status: IncidentStatus
+    event_count: int = Field(ge=1)
+    first_seen_at: datetime
+    last_seen_at: datetime
+    created_at: datetime
+    latest_triage_status: TriageRunStatus | None = None
+    latest_root_cause: str | None = None
+    latest_fallback_reason: str | None = None
+    latest_tool_calls_count: int | None = Field(default=None, ge=0, le=3)
+    latest_retrieval_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class IncidentListResponse(BaseModel):
+    """Paginated list of recent incidents for the dashboard."""
+
+    count: int = Field(ge=0)
+    incidents: list[IncidentListItem]
+
+
+class SimulateScenarioResponse(BaseModel):
+    """Response model for POST /api/v1/simulate/{scenario}."""
+
+    incident_id: UUID
+    scenario: ScenarioName
+    event_count: int = Field(ge=1)
+    incidents_affected: int = Field(ge=1)
