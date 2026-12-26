@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -48,6 +48,22 @@ class Settings(BaseSettings):
     mcp_transport: str = Field(default="stdio")
     mcp_read_only: bool = Field(default=True)
 
+    @model_validator(mode="after")
+    def _validate_invariants(self) -> Settings:
+        if self.db_pool_min_size > self.db_pool_max_size:
+            msg = "db_pool_min_size must be <= db_pool_max_size."
+            raise ValueError(msg)
+        if self.embedding_dim != 768:
+            msg = "embedding_dim must be 768 to match VECTOR(768) in schema.sql."
+            raise ValueError(msg)
+        if not self.mcp_read_only:
+            msg = "mcp_read_only must remain True per GEMINI.md Rule 5."
+            raise ValueError(msg)
+        if self.app_env not in {"development", "test"} and "*" in self.cors_origins_list:
+            msg = "Wildcard CORS origin '*' is forbidden outside development/test."
+            raise ValueError(msg)
+        return self
+
     @property
     def cors_origins_list(self) -> list[str]:
         """Return non-empty CORS origin strings parsed from comma-separated config."""
@@ -66,6 +82,9 @@ class Settings(BaseSettings):
         value = self.redis_url.get_secret_value().strip()
         if not value:
             msg = "REDIS_URL is required but not configured."
+            raise ValueError(msg)
+        if self.app_env not in {"development", "test"} and not value.startswith("rediss://"):
+            msg = "REDIS_URL must use rediss:// TLS outside development/test."
             raise ValueError(msg)
         return value
 

@@ -54,3 +54,25 @@
 - **Decision**: Execute a single parameterized SQL query with two CTEs (`vector_search` via `HNSW` cosine distance `<=>` and `fts_search` via `GIN` `content_tsv @@ plainto_tsquery`) joined via `FULL OUTER JOIN` and ranked using Reciprocal Rank Fusion (`1 / (60 + vec_rank) + 1 / (60 + fts_rank)`).
 - **Consequences**: Single database round-trip per search, scale-invariant score fusion without brittle linear weight tuning, and clear citation metadata (`source_path`, `title`, `section`, `chunk_index`) returned alongside `rrf_score`.
 
+## ADR-008: Read-Only `MCPServer` (MCP v2) with Service Allowlist and In-Process Invocation
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: `mcp==2.4.1` replaced `FastMCP` with `MCPServer`. Diagnostic tool execution during FastAPI/LangGraph triage also needs low latency without spawning per-request child processes while keeping standalone `stdio` support intact.
+- **Decision**: Define an official `MCPServer` in `backend/mcp_server/server.py` with `ToolAnnotations(read_only_hint=True, destructive_hint=False)`, `AllowedService` Pydantic allowlisting, bounded limits (`1..50`), and regex-validated optional tokens (`trace_id`, `release`). Invoke `await server.call_tool(...)` in-process from `diagnose_with_mcp` while retaining `mcp_server.run(transport="stdio")` for standalone CLI clients.
+- **Consequences**: Zero shell execution, zero raw SQL, sub-millisecond in-process diagnostic tool calls, and strict boundary validation before execution.
+
+## ADR-009: Flat Structured `MCPToolChoice` Schema and Routing-Enforced 3-Call Cap
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Gemini `response_schema` rejects arbitrary `dict` (`additionalProperties`) schemas, and prompt instructions alone cannot guarantee an LLM stops calling tools after 3 steps.
+- **Decision**: Model `MCPToolChoice` with flat optional scalar fields (`tool_name`, `service`, `limit`, `trace_id`, `release`), validate arguments in Python prior to invoking `MCPServer`, wrap every async retrieval/LLM/MCP step in `asyncio.wait_for(..., timeout=AGENT_NODE_TIMEOUT_SECONDS)`, and enforce `tool_calls_count >= AGENT_MAX_TOOL_CALLS` (3) inside LangGraph's conditional routing edge `route_after_diagnose`.
+- **Consequences**: Compatible with `gemini-2.5-flash` structured output, mathematically impossible to exceed 3 tool calls per triage run, and clean `timed_out` persistence on hangs.
+
+## ADR-010: Calibrated `retrieval_confidence` Gate and Deterministic Escalation Fallback
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Raw RRF (`k=60`) scores peak around `2/61 ≈ 0.0328`, which cannot be compared directly to `RETRIEVAL_CONFIDENCE_THRESHOLD=0.65`.
+- **Decision**: Normalize confidence in `[0.0, 1.0]` by combining top vector cosine similarity (`0.75`), FTS hit corroboration (`0.15`), and normalized RRF score (`0.10`), and require grounded citations in `RCAReport`. Whenever confidence falls below `0.65` or evidence is ungrounded/contradictory, route deterministically to `escalate_fallback` (`status='escalated'`, `fallback_reason='Insufficient Evidence - Escalate'`).
+- **Consequences**: Decoy anomalies with no matching runbook fail the confidence gate before calling Gemini, avoiding hallucinated root causes.
+
+

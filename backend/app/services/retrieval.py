@@ -172,7 +172,7 @@ class HybridRetriever:
             vector = [float(v) for v in query_embedding]
 
         per_leg_limit = candidate_limit or max(top_k * 4, 20)
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire(timeout=5.0) as conn:
             rows = await conn.fetch(
                 HYBRID_SEARCH_SQL,
                 vector,

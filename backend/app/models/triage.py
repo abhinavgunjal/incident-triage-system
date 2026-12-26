@@ -1,0 +1,86 @@
+"""Pydantic v2 schemas for triage execution, timeline events, and incident details."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+from backend.app.models.incident import IncidentSeverity, IncidentStatus
+
+TimelineStatus = Literal[
+    "started",
+    "completed",
+    "skipped",
+    "escalated",
+    "timed_out",
+    "failed",
+]
+
+TriageRunStatus = Literal[
+    "queued",
+    "running",
+    "completed",
+    "escalated",
+    "failed",
+    "timed_out",
+]
+
+
+class TimelineEvent(BaseModel):
+    """Structured node transition event persisted and streamed via SSE."""
+
+    step: str = Field(min_length=1, max_length=64)
+    status: TimelineStatus
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    detail: str = Field(min_length=1, max_length=512)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvidenceCitation(BaseModel):
+    """Grounded citation referencing an exact runbook title, MCP tool, or log event."""
+
+    source_type: Literal["runbook", "mcp_tool", "log_event"]
+    source_ref: str = Field(min_length=1, max_length=256)
+    excerpt: str = Field(min_length=1, max_length=1000)
+
+
+class TriageRunResponse(BaseModel):
+    """Response model for POST /api/v1/incidents/{incident_id}/triage and run history."""
+
+    triage_run_id: UUID
+    incident_id: UUID
+    fingerprint: str
+    status: TriageRunStatus
+    tool_calls_count: int = Field(ge=0, le=3)
+    retrieval_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    root_cause: str | None = None
+    evidence_summary: list[EvidenceCitation] = Field(default_factory=list)
+    recommended_actions: list[str] = Field(default_factory=list)
+    timeline_events: list[TimelineEvent] = Field(default_factory=list)
+    fallback_reason: str | None = None
+    started_at: datetime
+    completed_at: datetime | None = None
+    latency_ms: int | None = Field(default=None, ge=0)
+    created_at: datetime
+
+
+class IncidentDetailResponse(BaseModel):
+    """Detailed incident view including the latest triage run and timeline."""
+
+    id: UUID
+    fingerprint: str
+    title: str
+    service: str
+    environment: str
+    severity: IncidentSeverity
+    status: IncidentStatus
+    first_seen_at: datetime
+    last_seen_at: datetime
+    event_count: int = Field(ge=1)
+    created_at: datetime
+    updated_at: datetime
+    latest_triage_run: TriageRunResponse | None = None
+    timeline_events: list[TimelineEvent] = Field(default_factory=list)

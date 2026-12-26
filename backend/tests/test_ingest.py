@@ -233,5 +233,15 @@ async def test_ingest_returns_503_if_redis_queue_fails_and_422_on_empty_batch() 
                 json={"logs": [_sample_log_payload()[2]]},
             )
             assert fail_resp.status_code == 503
+
+            naive_log = dict(_sample_log_payload()[2])
+            naive_log["occurred_at"] = "2026-12-26T14:00:08"
+            naive_resp = await client.post("/api/v1/logs/ingest", json={"logs": [naive_log]})
+            assert naive_resp.status_code == 422
+
+            nul_log = dict(_sample_log_payload()[2])
+            nul_log["message"] = "bad\x00msg"
+            nul_resp = await client.post("/api/v1/logs/ingest", json={"logs": [nul_log]})
+            assert nul_resp.status_code == 422
     finally:
         app.dependency_overrides.clear()

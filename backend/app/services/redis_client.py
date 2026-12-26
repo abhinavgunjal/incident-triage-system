@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from uuid import UUID
 
@@ -9,6 +10,8 @@ import redis.asyncio as redis_async
 from fastapi import Request
 
 from backend.app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class RedisQueueClient:
@@ -27,6 +30,7 @@ class RedisQueueClient:
             decode_responses=True,
             socket_connect_timeout=3.0,
             socket_timeout=3.0,
+            health_check_interval=30,
         )
         return cls(client=client, key_prefix=settings.redis_key_prefix)
 
@@ -50,7 +54,8 @@ class RedisQueueClient:
         """Return True if Redis responds to PING, False on connection error."""
         try:
             return bool(await self._client.ping())
-        except Exception:
+        except Exception as exc:
+            logger.warning("Redis health probe failed: %s", type(exc).__name__)
             return False
 
     async def close(self) -> None:

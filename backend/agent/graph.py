@@ -1,0 +1,449 @@
+"""Compiled LangGraph state machine and PostgreSQL triage persistence runner."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+from langgraph.graph import END, START, StateGraph
+
+from backend.agent.nodes import (
+    AgentDependencies,
+    classify_incident_node,
+    diagnose_with_mcp_node,
+    escalate_fallback_node,
+    generate_rca_node,
+    retrieve_runbooks_node,
+)
+from backend.agent.state import TriageRunStatus, TriageState
+
+logger = logging.getLogger(__name__)
+
+SELECT_INCIDENT_FOR_UPDATE_SQL = """
+SELECT id, fingerprint, title, service, environment, severity, status
+FROM incidents
+WHERE id = $1
+FOR UPDATE;
+"""
+
+SELECT_INCIDENT_LOGS_SQL = """
+SELECT
+    id,
+    level,
+    trace_id,
+    request_id,
+    error_type,
+    LEFT(message, 1024) AS message,
+    LEFT(stack_trace, 2048) AS stack_trace,
+    attributes,
+    occurred_at
+FROM log_events
+WHERE incident_id = $1
+ORDER BY occurred_at DESC
+LIMIT 15;
+"""
+
+INSERT_TRIAGE_RUN_SQL = """
+INSERT INTO triage_runs (
+    incident_id,
+    fingerprint,
+    status,
+    tool_calls_count,
+    started_at
+)
+VALUES ($1, $2, 'running', 0, $3)
+RETURNING id, created_at;
+"""
+
+MARK_INCIDENT_TRIAGING_SQL = """
+UPDATE incidents
+SET status = 'triaging', updated_at = NOW()
+WHERE id = $1;
+"""
+
+FINALIZE_TRIAGE_RUN_SQL = """
+UPDATE triage_runs
+SET
+    status = $2,
+    tool_calls_count = $3,
+    retrieval_confidence = $4,
+    root_cause = $5,
+    evidence_summary = $6::jsonb,
+    recommended_actions = $7::jsonb,
+    timeline_events = $8::jsonb,
+    fallback_reason = $9,
+    completed_at = $10,
+    latency_ms = $11
+WHERE id = $1;
+"""
+
+FINALIZE_INCIDENT_STATUS_SQL = """
+UPDATE incidents
+SET status = $2, updated_at = NOW()
+WHERE id = $1 AND status = 'triaging';
+"""
+
+
+class IncidentNotFoundError(LookupError):
+    """Raised when triage is requested for a non-existent incident ID."""
+
+
+class IncidentConflictError(RuntimeError):
+    """Raised when an incident cannot be claimed for triage due to state conflict."""
+
+
+def build_triage_graph(deps: AgentDependencies) -> Any:
+    """Build and compile the bounded stateful LangGraph triage workflow."""
+    max_calls = min(3, max(1, deps.settings.agent_max_tool_calls))
+
+    async def _retrieve_node(state: TriageState) -> dict[str, Any]:
+        return await retrieve_runbooks_node(state, deps)
+
+    async def _diagnose_node(state: TriageState) -> dict[str, Any]:
+        return await diagnose_with_mcp_node(state, deps)
+
+    async def _rca_node(state: TriageState) -> dict[str, Any]:
+        return await generate_rca_node(state, deps)
+
+    def route_after_retrieval(state: TriageState) -> str:
+        if state.get("final_status") == "timed_out":
+            return END
+        chunks = state.get("retrieved_chunks", [])
+        confidence = state.get("retrieval_confidence", 0.0)
+        if not chunks or confidence < deps.settings.retrieval_confidence_threshold:
+            return "escalate_fallback"
+        return "diagnose_with_mcp"
+
+    def route_after_diagnose(state: TriageState) -> str:
+        if state.get("final_status") == "timed_out":
+            return END
+        if state.get("diagnosis_complete") or state.get("tool_calls_count", 0) >= max_calls:
+            return "generate_rca"
+        return "diagnose_with_mcp"
+
+    def route_after_rca(state: TriageState) -> str:
+        if state.get("final_status") == "timed_out":
+            return END
+        if state.get("rca_report") is None:
+            return "escalate_fallback"
+        return END
+
+    graph = StateGraph(TriageState)
+    graph.add_node("classify_incident", classify_incident_node)
+    graph.add_node("retrieve_runbooks", _retrieve_node)
+    graph.add_node("diagnose_with_mcp", _diagnose_node)
+    graph.add_node("generate_rca", _rca_node)
+    graph.add_node("escalate_fallback", escalate_fallback_node)
+
+    graph.add_edge(START, "classify_incident")
+    graph.add_edge("classify_incident", "retrieve_runbooks")
+    graph.add_conditional_edges(
+        "retrieve_runbooks",
+        route_after_retrieval,
+        {
+            "diagnose_with_mcp": "diagnose_with_mcp",
+            "escalate_fallback": "escalate_fallback",
+            END: END,
+        },
+    )
+    graph.add_conditional_edges(
+        "diagnose_with_mcp",
+        route_after_diagnose,
+        {
+            "diagnose_with_mcp": "diagnose_with_mcp",
+            "generate_rca": "generate_rca",
+            END: END,
+        },
+    )
+    graph.add_conditional_edges(
+        "generate_rca",
+        route_after_rca,
+        {
+            "escalate_fallback": "escalate_fallback",
+            END: END,
+        },
+    )
+    graph.add_edge("escalate_fallback", END)
+
+    return graph.compile()
+
+
+def _decode_json_field(raw: Any) -> dict[str, Any]:
+    """Safely decode JSONB column into a dictionary."""
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    return dict(raw)
+
+
+def _derive_incident_status(run_status: TriageRunStatus) -> str:
+    """Map triage run status to incidents.status while preserving active dedup unless escalated."""
+    if run_status == "escalated":
+        return "escalated"
+    return "open"
+
+
+async def _persist_triage_outcome(
+    *,
+    pool: asyncpg.Pool,
+    triage_run_id: UUID,
+    incident_id: UUID,
+    final_status: TriageRunStatus,
+    bounded_tool_calls: int,
+    retrieval_confidence: float,
+    root_cause: str | None,
+    evidence_summary: list[Any],
+    recommended_actions: list[Any],
+    timeline_events: list[Any],
+    fallback_reason: str | None,
+    completed_at: datetime,
+    latency_ms: int,
+) -> None:
+    """Persist final triage_runs outcome and release incident 'triaging' lock."""
+    next_incident_status = _derive_incident_status(final_status)
+    async with pool.acquire(timeout=5.0) as conn, conn.transaction():
+        await conn.execute(
+            FINALIZE_TRIAGE_RUN_SQL,
+            triage_run_id,
+            final_status,
+            bounded_tool_calls,
+            retrieval_confidence,
+            root_cause,
+            json.dumps(evidence_summary),
+            json.dumps(recommended_actions),
+            json.dumps(timeline_events),
+            fallback_reason,
+            completed_at,
+            latency_ms,
+        )
+        await conn.execute(
+            FINALIZE_INCIDENT_STATUS_SQL,
+            incident_id,
+            next_incident_status,
+        )
+
+
+async def run_incident_triage(
+    incident_id: UUID,
+    pool: asyncpg.Pool,
+    deps: AgentDependencies,
+) -> dict[str, Any]:
+    """Execute bounded LangGraph triage for an incident and persist results to PostgreSQL."""
+    started_at = datetime.now(UTC)
+    started_ns = time.perf_counter_ns()
+
+    async with pool.acquire(timeout=5.0) as conn, conn.transaction():
+        incident_row = await conn.fetchrow(SELECT_INCIDENT_FOR_UPDATE_SQL, incident_id)
+        if incident_row is None:
+            raise IncidentNotFoundError(f"Incident {incident_id} not found")
+
+        current_status = incident_row["status"]
+        if current_status == "triaging":
+            msg = f"Incident {incident_id} is already undergoing triage."
+            raise IncidentConflictError(msg)
+        if current_status == "resolved":
+            msg = f"Resolved incident {incident_id} cannot be re-triaged."
+            raise IncidentConflictError(msg)
+
+        try:
+            await conn.execute(MARK_INCIDENT_TRIAGING_SQL, incident_id)
+        except asyncpg.UniqueViolationError as exc:
+            msg = f"Another active incident already owns fingerprint for {incident_id}."
+            raise IncidentConflictError(msg) from exc
+
+        log_rows = await conn.fetch(SELECT_INCIDENT_LOGS_SQL, incident_id)
+        run_row = await conn.fetchrow(
+            INSERT_TRIAGE_RUN_SQL,
+            incident_id,
+            incident_row["fingerprint"],
+            started_at,
+        )
+
+    if run_row is None:
+        msg = f"Failed to create triage_runs row for incident {incident_id}"
+        raise RuntimeError(msg)
+
+    triage_run_id: UUID = run_row["id"]
+    run_created_at: datetime = run_row["created_at"]
+
+    sample_logs = [
+        {
+            "id": str(row["id"]),
+            "level": row["level"],
+            "trace_id": row["trace_id"],
+            "request_id": row["request_id"],
+            "error_type": row["error_type"],
+            "message": row["message"],
+            "stack_trace": row["stack_trace"],
+            "attributes": _decode_json_field(row["attributes"]),
+            "occurred_at": (
+                row["occurred_at"].isoformat()
+                if hasattr(row["occurred_at"], "isoformat")
+                else str(row["occurred_at"])
+            ),
+        }
+        for row in log_rows
+    ]
+
+    initial_state: TriageState = {
+        "incident_id": str(incident_id),
+        "fingerprint": incident_row["fingerprint"],
+        "service": incident_row["service"],
+        "environment": incident_row["environment"],
+        "severity": incident_row["severity"],
+        "title": incident_row["title"],
+        "sample_logs": sample_logs,
+        "symptom_summary": "",
+        "query_text": "",
+        "retrieved_chunks": [],
+        "retrieval_confidence": 0.0,
+        "tool_calls_count": 0,
+        "tool_history": [],
+        "diagnosis_complete": False,
+        "rca_report": None,
+        "final_status": "running",
+        "fallback_reason": None,
+        "timeline_events": [],
+        "error_detail": None,
+    }
+
+    compiled_graph = build_triage_graph(deps)
+    max_calls = min(3, max(1, deps.settings.agent_max_tool_calls))
+    node_timeout = max(1, deps.settings.agent_node_timeout_seconds)
+    workflow_timeout = float(node_timeout * (max_calls + 3) + 5)
+
+    final_status: TriageRunStatus = "failed"
+    final_state: dict[str, Any] = dict(initial_state)
+
+    try:
+        result_state = await asyncio.wait_for(
+            compiled_graph.ainvoke(initial_state, config={"recursion_limit": 12}),
+            timeout=workflow_timeout,
+        )
+        final_state = dict(result_state)
+        candidate_status = final_state.get("final_status", "failed")
+        final_status = (
+            candidate_status
+            if candidate_status in ("completed", "escalated", "timed_out")
+            else "failed"
+        )
+    except TimeoutError:
+        final_status = "timed_out"
+        final_state["timeline_events"] = [
+            *final_state.get("timeline_events", []),
+            {
+                "step": "triage_runner",
+                "status": "timed_out",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "detail": f"Triage workflow exceeded deadline ({workflow_timeout:.0f}s)",
+                "metadata": {"triage_run_id": str(triage_run_id)},
+            },
+        ]
+    except asyncio.CancelledError:
+        completed_at = datetime.now(UTC)
+        latency_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+        cancelled_timeline = [
+            *final_state.get("timeline_events", []),
+            {
+                "step": "triage_runner",
+                "status": "failed",
+                "timestamp": completed_at.isoformat(),
+                "detail": "Triage workflow cancelled before completion",
+                "metadata": {"triage_run_id": str(triage_run_id)},
+            },
+        ]
+        try:
+            await asyncio.shield(
+                _persist_triage_outcome(
+                    pool=pool,
+                    triage_run_id=triage_run_id,
+                    incident_id=incident_id,
+                    final_status="failed",
+                    bounded_tool_calls=min(
+                        max_calls,
+                        max(0, int(final_state.get("tool_calls_count", 0))),
+                    ),
+                    retrieval_confidence=float(final_state.get("retrieval_confidence", 0.0)),
+                    root_cause=None,
+                    evidence_summary=[],
+                    recommended_actions=[],
+                    timeline_events=cancelled_timeline,
+                    fallback_reason=None,
+                    completed_at=completed_at,
+                    latency_ms=latency_ms,
+                )
+            )
+        except Exception:
+            logger.exception("Failed cleanup after cancellation for triage_run=%s", triage_run_id)
+        raise
+    except Exception:
+        logger.exception("Triage workflow failed unexpectedly for triage_run=%s", triage_run_id)
+        final_status = "failed"
+        final_state["timeline_events"] = [
+            *final_state.get("timeline_events", []),
+            {
+                "step": "triage_runner",
+                "status": "failed",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "detail": f"Triage workflow failed unexpectedly (run_id={triage_run_id})",
+                "metadata": {"triage_run_id": str(triage_run_id)},
+            },
+        ]
+
+    completed_at = datetime.now(UTC)
+    latency_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+
+    bounded_tool_calls = min(max_calls, max(0, int(final_state.get("tool_calls_count", 0))))
+    rca = final_state.get("rca_report") or {}
+    root_cause = rca.get("root_cause") if final_status == "completed" else None
+    evidence_summary = rca.get("evidence_summary", []) if final_status == "completed" else []
+    recommended_actions = (
+        rca.get("recommended_actions", []) if final_status == "completed" else []
+    )
+    retrieval_confidence = float(final_state.get("retrieval_confidence", 0.0))
+    timeline_events = final_state.get("timeline_events", [])
+    fallback_reason = final_state.get("fallback_reason")
+
+    await _persist_triage_outcome(
+        pool=pool,
+        triage_run_id=triage_run_id,
+        incident_id=incident_id,
+        final_status=final_status,
+        bounded_tool_calls=bounded_tool_calls,
+        retrieval_confidence=retrieval_confidence,
+        root_cause=root_cause,
+        evidence_summary=evidence_summary,
+        recommended_actions=recommended_actions,
+        timeline_events=timeline_events,
+        fallback_reason=fallback_reason,
+        completed_at=completed_at,
+        latency_ms=latency_ms,
+    )
+
+    return {
+        "triage_run_id": triage_run_id,
+        "incident_id": incident_id,
+        "fingerprint": incident_row["fingerprint"],
+        "status": final_status,
+        "tool_calls_count": bounded_tool_calls,
+        "retrieval_confidence": retrieval_confidence,
+        "root_cause": root_cause,
+        "evidence_summary": evidence_summary,
+        "recommended_actions": recommended_actions,
+        "timeline_events": timeline_events,
+        "fallback_reason": fallback_reason,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "latency_ms": latency_ms,
+        "created_at": run_created_at,
+    }

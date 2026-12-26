@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import asyncpg
 from fastapi import Request
 from pgvector.asyncpg import register_vector
 
 from backend.app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -22,6 +26,7 @@ async def create_db_pool(settings: Settings) -> asyncpg.Pool:
         dsn=dsn,
         min_size=settings.db_pool_min_size,
         max_size=settings.db_pool_max_size,
+        timeout=5.0,
         command_timeout=timeout_seconds,
         init=_init_connection,
     )
@@ -38,10 +43,11 @@ async def check_db_health(pool: asyncpg.Pool | None) -> bool:
     if pool is None:
         return False
     try:
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=2.0) as conn:
             result = await conn.fetchval("SELECT 1", timeout=2.0)
         return result == 1
-    except Exception:
+    except Exception as exc:
+        logger.warning("Database health probe failed: %s", type(exc).__name__)
         return False
 
 

@@ -30,6 +30,10 @@ def test_settings_defaults_and_secret_validation() -> None:
         settings.require_redis_url()
     with pytest.raises(ValueError, match="GEMINI_API_KEY"):
         settings.require_gemini_api_key()
+    with pytest.raises(ValueError, match="db_pool_min_size"):
+        Settings(_env_file=None, db_pool_min_size=12, db_pool_max_size=5)
+    with pytest.raises(ValueError, match="embedding_dim"):
+        Settings(_env_file=None, embedding_dim=1536)
 
 
 @pytest.mark.unit

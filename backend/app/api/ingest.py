@@ -149,8 +149,8 @@ async def ingest_log_batch(
     upserted_rows: list[dict[str, Any]] = []
     incident_id_by_fp: dict[str, UUID] = {}
 
-    async with pool.acquire() as conn, conn.transaction():
-        for fp, group in groups.items():
+    async with pool.acquire(timeout=5.0) as conn, conn.transaction():
+        for fp, group in sorted(groups.items()):
             row = await conn.fetchrow(
                 UPSERT_ACTIVE_INCIDENT_SQL,
                 fp,
@@ -181,7 +181,7 @@ async def ingest_log_batch(
                 log.message,
                 log.error_type,
                 log.stack_trace,
-                json.dumps(log.attributes),
+                json.dumps(log.attributes, allow_nan=False),
                 log.occurred_at,
             )
             for log, fp in zip(logs, fingerprints, strict=True)
@@ -226,6 +226,9 @@ async def ingest_log_batch(
     "/logs/ingest",
     response_model=IngestLogsResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        503: {"description": "Database or Redis queue temporarily unavailable."},
+    },
 )
 async def ingest_logs(
     payload: IngestLogsRequest,
