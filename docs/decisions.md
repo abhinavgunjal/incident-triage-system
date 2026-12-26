@@ -37,3 +37,20 @@
 - **Context**: Evaluation suites need repeatable failure bursts (including an unsolvable decoy to test `"Insufficient Evidence - Escalate"`) without leaking labels inside the log payload.
 - **Decision**: Build `evals/generate_logs.py` using pure Python 3.11 stdlib, defaulting to JSONL on stdout (`--output -`), with an optional `--manifest` flag writing expected outcomes separately.
 - **Consequences**: Reproducible eval inputs runnable before DB/LLM provisioning, and clean separation between raw telemetry and evaluation grading criteria.
+
+## ADR-006: Dynamic Token Normalization and Alert-Storm Deduplication Boundary
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Alert storms emit hundreds of nearly identical `ERROR`/`FATAL` stack traces differing only in timestamps, UUIDs, IP addresses, numeric IDs, and memory addresses. In addition, healthy `INFO`/`WARN` baseline logs in the same batch must be searchable without spawning spurious incidents.
+- **Decision**:
+  - Normalize dynamic tokens in deterministic order (`ISO/slash timestamps -> UUIDs -> prefixed IDs -> hex memory addresses -> IPv4/IPv6 -> standalone numeric tokens -> whitespace/lowercase`) across `service | environment | error_type | message | innermost stack frame`, then hash via SHA-256.
+  - Persist **all** ingested logs into `log_events`, while only `ERROR` and `FATAL` events trigger an atomic `INSERT ... ON CONFLICT (fingerprint) WHERE status IN ('open', 'triaging') DO UPDATE` incident upsert. Push only newly created incident IDs (`xmax = 0`) to Redis.
+- **Consequences**: 100 noisy duplicate stack traces collapse into a single active incident and a single Redis triage job, while resolved/escalated fingerprints re-open cleanly on future outages and baseline `INFO`/`WARN` telemetry remains intact for diagnostic queries.
+
+## ADR-007: Single-Query Two-CTE Hybrid Search with Reciprocal Rank Fusion (`k=60`)
+- **Date**: 2026-12-26
+- **Status**: Accepted
+- **Context**: Semantic vector search (`gemini-embedding-001` at `output_dimensionality=768`) captures conceptual similarity, whereas exact error codes (`502`, `OOM`, `gaierror`) benefit from PostgreSQL FTS (`plainto_tsquery('english', ...)`). Merging two separate client round-trips adds latency and score-calibration complexity.
+- **Decision**: Execute a single parameterized SQL query with two CTEs (`vector_search` via `HNSW` cosine distance `<=>` and `fts_search` via `GIN` `content_tsv @@ plainto_tsquery`) joined via `FULL OUTER JOIN` and ranked using Reciprocal Rank Fusion (`1 / (60 + vec_rank) + 1 / (60 + fts_rank)`).
+- **Consequences**: Single database round-trip per search, scale-invariant score fusion without brittle linear weight tuning, and clear citation metadata (`source_path`, `title`, `section`, `chunk_index`) returned alongside `rrf_score`.
+
