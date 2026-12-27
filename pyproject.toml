@@ -20,6 +20,8 @@ dependencies = [
     "google-genai>=3.0.0,<4.0.0",
     "httpx>=0.27.0",
     "python-dotenv>=1.0.0",
+    "alembic>=1.14.0",
+    "greenlet>=3.0.0",
 ]
 
 [project.optional-dependencies]

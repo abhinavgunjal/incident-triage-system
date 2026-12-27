@@ -18,13 +18,18 @@ from backend.agent.graph import (
 )
 from backend.agent.nodes import AgentDependencies
 from backend.app.config import Settings
+from backend.app.models.incident import IncidentSeverity, IncidentStatus
 from backend.app.models.triage import (
     EvidenceCitation,
     IncidentDetailResponse,
     IncidentListItem,
     IncidentListResponse,
+    IncidentStatusUpdateResponse,
+    IncidentVerdictRequest,
     TimelineEvent,
     TriageRunResponse,
+    TriageVerdictResponse,
+    UpdateIncidentStatusRequest,
 )
 from backend.app.services.embeddings import GeminiEmbeddingClient, build_gemini_http_options
 from backend.app.services.retrieval import HybridRetriever
@@ -37,6 +42,7 @@ SELECT_INCIDENT_DETAIL_SQL = """
 SELECT
     id,
     fingerprint,
+    external_fingerprint,
     title,
     service,
     environment,
@@ -44,6 +50,8 @@ SELECT
     status,
     first_seen_at,
     last_seen_at,
+    acknowledged_at,
+    resolved_at,
     event_count,
     created_at,
     updated_at
@@ -67,6 +75,11 @@ SELECT
     started_at,
     completed_at,
     latency_ms,
+    human_verdict,
+    verdict_note,
+    verdict_at,
+    input_tokens,
+    output_tokens,
     created_at
 FROM triage_runs
 WHERE incident_id = $1
@@ -86,12 +99,15 @@ SELECT
     i.event_count,
     i.first_seen_at,
     i.last_seen_at,
+    i.acknowledged_at,
+    i.resolved_at,
     i.created_at,
     tr.status AS latest_triage_status,
     tr.root_cause AS latest_root_cause,
     tr.fallback_reason AS latest_fallback_reason,
     tr.tool_calls_count AS latest_tool_calls_count,
-    tr.retrieval_confidence AS latest_retrieval_confidence
+    tr.retrieval_confidence AS latest_retrieval_confidence,
+    tr.human_verdict AS human_verdict
 FROM incidents i
 LEFT JOIN LATERAL (
     SELECT
@@ -99,15 +115,67 @@ LEFT JOIN LATERAL (
         root_cause,
         fallback_reason,
         tool_calls_count,
-        retrieval_confidence
+        retrieval_confidence,
+        human_verdict
     FROM triage_runs
     WHERE incident_id = i.id
     ORDER BY created_at DESC, id DESC
     LIMIT 1
 ) tr ON TRUE
+WHERE ($2::text IS NULL OR i.status = $2)
+  AND ($3::text IS NULL OR i.service = $3)
+  AND ($4::text IS NULL OR i.severity = $4)
 ORDER BY i.created_at DESC, i.id DESC
 LIMIT $1;
 """
+
+SELECT_INCIDENT_STATUS_FOR_UPDATE_SQL = """
+SELECT id, fingerprint, status, acknowledged_at, resolved_at
+FROM incidents
+WHERE id = $1
+FOR UPDATE;
+"""
+
+UPDATE_INCIDENT_LIFECYCLE_SQL = """
+UPDATE incidents
+SET status = $2,
+    acknowledged_at = CASE
+        WHEN $2 = 'acknowledged' THEN COALESCE(acknowledged_at, NOW())
+        ELSE acknowledged_at
+    END,
+    resolved_at = CASE
+        WHEN $2 = 'resolved' THEN COALESCE(resolved_at, NOW())
+        WHEN $2 IN ('open', 'acknowledged') THEN NULL
+        ELSE resolved_at
+    END,
+    updated_at = NOW()
+WHERE id = $1
+RETURNING id, status, acknowledged_at, resolved_at, updated_at;
+"""
+
+CHECK_INCIDENT_EXISTS_SQL = """
+SELECT id FROM incidents WHERE id = $1;
+"""
+
+RECORD_LATEST_TRIAGE_VERDICT_SQL = """
+UPDATE triage_runs
+SET human_verdict = $2,
+    verdict_note = $3,
+    verdict_at = NOW()
+WHERE id = (
+    SELECT id
+    FROM triage_runs
+    WHERE incident_id = $1
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+)
+RETURNING id, incident_id, human_verdict, verdict_note, verdict_at;
+"""
+
+
+def _optional_col(row: Any, key: str) -> Any:
+    """Safely read optional migration columns across asyncpg.Record and test dict mocks."""
+    return row[key] if key in row else None
 
 
 def _decode_json_list(raw: Any) -> list[Any]:
@@ -184,10 +252,20 @@ async def get_agent_dependencies(
 async def list_incidents(
     pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    incident_status: Annotated[IncidentStatus | None, Query(alias="status")] = None,
+    service: Annotated[str | None, Query(max_length=128)] = None,
+    severity: Annotated[IncidentSeverity | None, Query()] = None,
 ) -> IncidentListResponse:
-    """List recent incidents newest-first with their latest triage summary."""
+    """List recent incidents newest-first with optional filters and triage verdict summary."""
+    clean_service = service.strip() if isinstance(service, str) and service.strip() else None
     async with pool.acquire(timeout=5.0) as conn:
-        rows = await conn.fetch(SELECT_RECENT_INCIDENTS_SQL, limit)
+        rows = await conn.fetch(
+            SELECT_RECENT_INCIDENTS_SQL,
+            limit,
+            incident_status,
+            clean_service,
+            severity,
+        )
 
     items = [
         IncidentListItem(
@@ -201,6 +279,8 @@ async def list_incidents(
             event_count=int(row["event_count"]),
             first_seen_at=row["first_seen_at"],
             last_seen_at=row["last_seen_at"],
+            acknowledged_at=_optional_col(row, "acknowledged_at"),
+            resolved_at=_optional_col(row, "resolved_at"),
             created_at=row["created_at"],
             latest_triage_status=row["latest_triage_status"],
             latest_root_cause=row["latest_root_cause"],
@@ -215,6 +295,7 @@ async def list_incidents(
                 if row["latest_retrieval_confidence"] is not None
                 else None
             ),
+            human_verdict=_optional_col(row, "human_verdict"),
         )
         for row in rows
     ]
@@ -297,12 +378,18 @@ async def get_incident_detail(
             started_at=run_row["started_at"],
             completed_at=run_row["completed_at"],
             latency_ms=run_row["latency_ms"],
+            human_verdict=_optional_col(run_row, "human_verdict"),
+            verdict_note=_optional_col(run_row, "verdict_note"),
+            verdict_at=_optional_col(run_row, "verdict_at"),
+            input_tokens=_optional_col(run_row, "input_tokens"),
+            output_tokens=_optional_col(run_row, "output_tokens"),
             created_at=run_row["created_at"],
         )
 
     return IncidentDetailResponse(
         id=incident_row["id"],
         fingerprint=incident_row["fingerprint"],
+        external_fingerprint=_optional_col(incident_row, "external_fingerprint"),
         title=incident_row["title"],
         service=incident_row["service"],
         environment=incident_row["environment"],
@@ -310,9 +397,112 @@ async def get_incident_detail(
         status=incident_row["status"],
         first_seen_at=incident_row["first_seen_at"],
         last_seen_at=incident_row["last_seen_at"],
+        acknowledged_at=_optional_col(incident_row, "acknowledged_at"),
+        resolved_at=_optional_col(incident_row, "resolved_at"),
         event_count=int(incident_row["event_count"]),
         created_at=incident_row["created_at"],
         updated_at=incident_row["updated_at"],
         latest_triage_run=latest_run,
         timeline_events=timeline_events,
+    )
+
+
+@router.patch(
+    "/incidents/{incident_id}/status",
+    response_model=IncidentStatusUpdateResponse,
+    responses={
+        404: {"description": "Incident not found."},
+        409: {"description": "Invalid lifecycle transition or active fingerprint conflict."},
+        503: {"description": "Database temporarily unavailable."},
+    },
+)
+async def update_incident_status(
+    incident_id: UUID,
+    payload: UpdateIncidentStatusRequest,
+    pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
+) -> IncidentStatusUpdateResponse:
+    """Transition incident lifecycle status between open, acknowledged, and resolved."""
+    async with pool.acquire(timeout=5.0) as conn, conn.transaction():
+        current = await conn.fetchrow(SELECT_INCIDENT_STATUS_FOR_UPDATE_SQL, incident_id)
+        if current is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Incident {incident_id} not found",
+            )
+        current_status = str(current["status"])
+        if current_status == "triaging":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot manually transition an incident while triage is actively running.",
+            )
+        if current_status == "resolved" and payload.status == "acknowledged":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Resolved incident must be reopened to 'open' before acknowledging.",
+            )
+        try:
+            updated = await conn.fetchrow(
+                UPDATE_INCIDENT_LIFECYCLE_SQL,
+                incident_id,
+                payload.status,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another active incident already owns this fingerprint.",
+            ) from exc
+
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Failed to update incident status.",
+        )
+    return IncidentStatusUpdateResponse(
+        id=updated["id"],
+        status=updated["status"],
+        acknowledged_at=updated["acknowledged_at"],
+        resolved_at=updated["resolved_at"],
+        updated_at=updated["updated_at"],
+    )
+
+
+@router.post(
+    "/incidents/{incident_id}/verdict",
+    response_model=TriageVerdictResponse,
+    responses={
+        404: {"description": "Incident not found."},
+        409: {"description": "No triage run exists for this incident yet."},
+        503: {"description": "Database temporarily unavailable."},
+    },
+)
+async def submit_incident_verdict(
+    incident_id: UUID,
+    payload: IncidentVerdictRequest,
+    pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
+) -> TriageVerdictResponse:
+    """Record operator confirmation or override verdict on the latest triage run."""
+    async with pool.acquire(timeout=5.0) as conn, conn.transaction():
+        inc_exists = await conn.fetchrow(CHECK_INCIDENT_EXISTS_SQL, incident_id)
+        if inc_exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Incident {incident_id} not found",
+            )
+        verdict_row = await conn.fetchrow(
+            RECORD_LATEST_TRIAGE_VERDICT_SQL,
+            incident_id,
+            payload.verdict,
+            payload.note,
+        )
+    if verdict_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No triage run exists for this incident yet.",
+        )
+    return TriageVerdictResponse(
+        triage_run_id=verdict_row["id"],
+        incident_id=verdict_row["incident_id"],
+        human_verdict=verdict_row["human_verdict"],
+        verdict_note=verdict_row["verdict_note"],
+        verdict_at=verdict_row["verdict_at"],
     )

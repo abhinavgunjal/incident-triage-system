@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Sequence
 from uuid import UUID
 
@@ -49,6 +50,22 @@ class RedisQueueClient:
         if not unique_ids:
             return 0
         return int(await self._client.rpush(self.queue_key, *unique_ids))
+
+    async def check_rate_limit(
+        self,
+        *,
+        bucket: str,
+        limit: int,
+        window_seconds: int = 60,
+    ) -> tuple[bool, int]:
+        """Apply fixed-window counter check (1-2 Redis commands per write request)."""
+        window_id = int(time.time() // window_seconds)
+        key = f"{self._key_prefix}:ratelimit:{bucket}:{window_id}"
+        count = int(await self._client.incr(key))
+        if count == 1:
+            await self._client.expire(key, window_seconds + 1)
+        retry_after = max(1, window_seconds - int(time.time() % window_seconds))
+        return count <= limit, retry_after
 
     async def ping(self) -> bool:
         """Return True if Redis responds to PING, False on connection error."""

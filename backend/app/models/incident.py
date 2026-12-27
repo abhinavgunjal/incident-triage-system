@@ -10,7 +10,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 LogLevel = Literal["DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
 IncidentSeverity = Literal["sev1", "sev2", "sev3", "sev4"]
-IncidentStatus = Literal["open", "triaging", "resolved", "escalated"]
+IncidentStatus = Literal["open", "triaging", "acknowledged", "resolved", "escalated"]
 
 MAX_ATTRIBUTE_KEYS = 64
 MAX_ATTRIBUTES_BYTES = 16384

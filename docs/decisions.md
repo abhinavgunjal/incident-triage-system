@@ -110,6 +110,18 @@
   - Centralize `build_gemini_http_options` with `HttpRetryOptions` (`4` attempts, exponential backoff on `408/429/500/502/503/504`, capped per-attempt HTTP timeout) and raise default `AGENT_NODE_TIMEOUT_SECONDS` from `15` to `30`.
 - **Consequences**: Live Neon + Gemini Solvable RCA Accuracy and Runbook Citation Recall improved from `41.7%` to `100.0%` (`1.80` avg MCP calls, `19291 ms` p95 latency, vs `75.0%` accuracy / `0.0%` decoy escalation for `baseline_vector_only`) while preserving `100.0%` Decoy Escalation Accuracy.
 
+## ADR-015: Raw-SQL Alembic Migrations, HNSW Iterative Scan, Alertmanager Webhook, and Fail-Open Rate Limiting
+- **Date**: 2026-12-27
+- **Status**: Accepted
+- **Context**: Moving toward production readiness requires versioned schema evolution without reintroducing ORM overhead or sync I/O, preventing filtered `pgvector` HNSW scans from under-returning results, accepting real Prometheus Alertmanager v4 webhooks idempotently, tracking human triage verdicts/lifecycle states, and protecting write endpoints on Upstash Redis free tier without background polling.
+- **Decision**:
+  - Adopt Alembic (`env.py` with `asyncpg` + SSL parameter translation) running strictly raw-SQL `op.execute(...)` migrations (`0001_initial_schema`, `0002_lifecycle_and_verdicts`) while retaining pure `asyncpg` queries in the application layer.
+  - Execute `SET LOCAL hnsw.iterative_scan = relaxed_order` inside a savepoint transaction before `HYBRID_SEARCH_SQL` with a safe `asyncpg.PostgresError` fallback for older `pgvector` builds and test mocks.
+  - Add `POST /api/v1/webhooks/alertmanager` validating optional `X-Webhook-Secret` via constant-time `hmac.compare_digest`, deduplicating retries via Alertmanager `external_fingerprint` + `ingest_log_batch`, and auto-resolving matching incidents on `status="resolved"`.
+  - Extend lifecycle APIs (`PATCH /incidents/{id}/status`, `POST /incidents/{id}/verdict`, filtered `GET /incidents`) and protect write routes via pure-ASGI `WriteRateLimitMiddleware` (`INCR` + `EXPIRE` only on first hit in window, fail-open on Redis errors) plus `SecurityHeadersMiddleware` (`nosniff`, `DENY`, `strict-origin-when-cross-origin`) without buffering SSE streams.
+- **Consequences**: Schema migrations are tracked cleanly (`0002`), Alertmanager retries and resolutions are idempotent, closed-loop operator verdicts are persisted on `triage_runs`, and write routes are protected at 1-2 Redis commands per request.
+
+
 
 
 

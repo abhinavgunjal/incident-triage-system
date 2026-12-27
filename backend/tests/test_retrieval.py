@@ -166,6 +166,59 @@ async def test_hybrid_retriever_executes_parameterized_query_and_returns_citatio
 
 
 @pytest.mark.unit
+async def test_hybrid_retriever_applies_hnsw_iterative_scan_with_safe_fallback() -> None:
+    import asyncpg
+
+    chunk_id = uuid4()
+    fake_row = {
+        "id": chunk_id,
+        "source_path": "runbooks/01_db_pool_exhaustion.md",
+        "title": "Runbook: PostgreSQL Connection Pool Exhaustion",
+        "section": "Root Cause",
+        "chunk_index": 1,
+        "service_tags": ["checkout-api"],
+        "content": "pool exhaustion",
+        "metadata": {},
+        "rrf_score": 2.0 / 61.0,
+        "vec_rank": 1,
+        "fts_rank": 1,
+        "cosine_similarity": 0.90,
+        "fts_score": 0.80,
+    }
+
+    conn = MagicMock()
+    conn.execute = AsyncMock()
+    conn.fetch = AsyncMock(return_value=[fake_row])
+    tx_ctx = MagicMock()
+    tx_ctx.__aenter__ = AsyncMock(return_value=None)
+    tx_ctx.__aexit__ = AsyncMock(return_value=False)
+    conn.transaction.return_value = tx_ctx
+    acq_ctx = MagicMock()
+    acq_ctx.__aenter__ = AsyncMock(return_value=conn)
+    acq_ctx.__aexit__ = AsyncMock(return_value=False)
+    pool = MagicMock()
+    pool.acquire.return_value = acq_ctx
+
+    retriever = HybridRetriever(pool=pool)
+    hits = await retriever.search("PoolTimeoutError", query_embedding=[0.1] * 768, top_k=3)
+    assert len(hits) == 1
+    conn.execute.assert_awaited_once_with("SET LOCAL hnsw.iterative_scan = relaxed_order;")
+
+    # Graceful fallback when server lacks pgvector 0.8 hnsw.iterative_scan
+    conn.execute = AsyncMock(
+        side_effect=asyncpg.UndefinedObjectError("unrecognized configuration parameter")
+    )
+    hits_fallback = await retriever.search(
+        "PoolTimeoutError",
+        query_embedding=[0.1] * 768,
+        top_k=3,
+        service_filter="checkout-api",
+    )
+    assert len(hits_fallback) == 1
+    assert conn.fetch.await_args.args[6] == "checkout-api"
+
+
+@pytest.mark.unit
 async def test_seed_runbook_chunks_supports_embed_and_skip_embeddings_modes() -> None:
     chunks = load_runbooks_from_dir(DEFAULT_RUNBOOKS_DIR)[:2]
 

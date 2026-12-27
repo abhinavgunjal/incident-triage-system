@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
 from fastapi import Request
@@ -11,6 +13,32 @@ from pgvector.asyncpg import register_vector
 from backend.app.config import Settings
 
 logger = logging.getLogger(__name__)
+
+
+def build_asyncpg_migration_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Convert postgresql:// DSN to SQLAlchemy postgresql+asyncpg:// with SSL mapping."""
+    parts = urlsplit(raw_url.strip())
+    scheme = parts.scheme
+    async_scheme = "postgresql+asyncpg" if scheme in {"postgres", "postgresql"} else scheme
+
+    connect_args: dict[str, Any] = {}
+    filtered_query: list[tuple[str, str]] = []
+    for key, val in parse_qsl(parts.query, keep_blank_values=True):
+        key_lower = key.lower()
+        if key_lower == "sslmode":
+            if val.lower() in {"require", "verify-ca", "verify-full"}:
+                connect_args["ssl"] = "require"
+            elif val.lower() == "disable":
+                connect_args["ssl"] = False
+            continue
+        if key_lower == "channel_binding":
+            continue
+        filtered_query.append((key, val))
+
+    rebuilt = urlunsplit(
+        (async_scheme, parts.netloc, parts.path, urlencode(filtered_query), parts.fragment)
+    )
+    return rebuilt, connect_args
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:

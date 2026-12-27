@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -12,6 +15,10 @@ import asyncpg
 from pydantic import BaseModel, Field
 
 from backend.app.services.embeddings import GeminiEmbeddingClient
+
+logger = logging.getLogger(__name__)
+
+SET_HNSW_ITERATIVE_SCAN_SQL = "SET LOCAL hnsw.iterative_scan = relaxed_order;"
 
 DEFAULT_RRF_K = 60
 DEFAULT_FTS_MAX_TOKENS = 24
@@ -190,6 +197,55 @@ def _decode_metadata(raw_metadata: Any) -> dict[str, Any]:
     return dict(raw_metadata)
 
 
+@asynccontextmanager
+async def _optional_transaction(conn: Any) -> AsyncIterator[bool]:
+    """Enter an asyncpg transaction when supported, skipping gracefully on simple test mocks."""
+    tx_factory = getattr(conn, "transaction", None)
+    if not callable(tx_factory):
+        yield False
+        return
+    tx_ctx = tx_factory()
+    enter_fn = getattr(tx_ctx, "__aenter__", None)
+    exit_fn = getattr(tx_ctx, "__aexit__", None)
+    is_async_ctx = (
+        callable(enter_fn)
+        and callable(exit_fn)
+        and (
+            inspect.iscoroutinefunction(enter_fn)
+            or inspect.iscoroutinefunction(getattr(enter_fn, "__func__", None))
+            or type(enter_fn).__name__ == "AsyncMock"
+        )
+    )
+    if not is_async_ctx:
+        yield False
+        return
+    async with tx_ctx:
+        yield True
+
+
+async def _enable_relaxed_hnsw_scan(conn: Any) -> None:
+    """Apply pgvector >= 0.8 HNSW iterative scan inside a savepoint with safe fallback."""
+    execute_fn = getattr(conn, "execute", None)
+    if not callable(execute_fn):
+        return
+    if not (
+        inspect.iscoroutinefunction(execute_fn)
+        or inspect.iscoroutinefunction(getattr(execute_fn, "__func__", None))
+        or type(execute_fn).__name__ == "AsyncMock"
+    ):
+        return
+    try:
+        async with _optional_transaction(conn):
+            res = execute_fn(SET_HNSW_ITERATIVE_SCAN_SQL)
+            if inspect.isawaitable(res):
+                await res
+    except asyncpg.PostgresError as exc:
+        logger.debug(
+            "Skipping hnsw.iterative_scan setting (unsupported by server): %s",
+            type(exc).__name__,
+        )
+
+
 class HybridRetriever:
     """Execute hybrid vector + full-text RRF search against PostgreSQL runbook_chunks."""
 
@@ -237,15 +293,18 @@ class HybridRetriever:
         per_leg_limit = candidate_limit or max(top_k * 4, 20)
         fts_query = build_or_tsquery(cleaned_query)
         async with self._pool.acquire(timeout=5.0) as conn:
-            rows = await conn.fetch(
-                HYBRID_SEARCH_SQL,
-                vector,
-                fts_query,
-                per_leg_limit,
-                top_k,
-                rrf_k,
-                service_filter,
-            )
+            async with _optional_transaction(conn) as in_tx:
+                if in_tx:
+                    await _enable_relaxed_hnsw_scan(conn)
+                rows = await conn.fetch(
+                    HYBRID_SEARCH_SQL,
+                    vector,
+                    fts_query,
+                    per_leg_limit,
+                    top_k,
+                    rrf_k,
+                    service_filter,
+                )
 
         return [
             RetrievedChunk(

@@ -17,7 +17,9 @@ from backend.app.api.ingest import router as ingest_router
 from backend.app.api.simulate import router as simulate_router
 from backend.app.api.stream import router as stream_router
 from backend.app.api.triage import router as triage_router
+from backend.app.api.webhooks import router as webhooks_router
 from backend.app.config import Settings, get_settings
+from backend.app.middleware.security import SecurityHeadersMiddleware, WriteRateLimitMiddleware
 from backend.app.models.incident import HealthResponse
 from backend.app.services.embeddings import build_gemini_http_options
 from backend.app.services.redis_client import RedisQueueClient
@@ -92,12 +94,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.gemini_client = None
     app.state.gemini_client_lock = asyncio.Lock()
 
+    app.add_middleware(WriteRateLimitMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origins_list,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Webhook-Secret"],
     )
 
     @app.exception_handler(asyncpg.PostgresError)
@@ -148,4 +152,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(simulate_router, prefix="/api/v1")
     app.include_router(stream_router, prefix="/api/v1")
     app.include_router(triage_router, prefix="/api/v1")
+    app.include_router(webhooks_router, prefix="/api/v1")
     return app

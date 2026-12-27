@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     mcp_transport: str = Field(default="stdio")
     mcp_read_only: bool = Field(default=True)
 
+    # Webhooks & Write Rate Limiting
+    webhook_secret: SecretStr = Field(default=SecretStr(""))
+    rate_limit_per_minute: int = Field(default=20, ge=1, le=10000)
+
     @model_validator(mode="after")
     def _validate_invariants(self) -> Settings:
         if self.db_pool_min_size > self.db_pool_max_size:

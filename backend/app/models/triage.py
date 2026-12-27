@@ -6,9 +6,12 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.app.models.incident import IncidentSeverity, IncidentStatus
+
+HumanVerdict = Literal["confirmed", "overridden"]
+LifecycleTargetStatus = Literal["acknowledged", "resolved", "open"]
 
 TimelineStatus = Literal[
     "started",
@@ -72,6 +75,11 @@ class TriageRunResponse(BaseModel):
     started_at: datetime
     completed_at: datetime | None = None
     latency_ms: int | None = Field(default=None, ge=0)
+    human_verdict: HumanVerdict | None = None
+    verdict_note: str | None = None
+    verdict_at: datetime | None = None
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
     created_at: datetime
 
 
@@ -87,6 +95,9 @@ class IncidentDetailResponse(BaseModel):
     status: IncidentStatus
     first_seen_at: datetime
     last_seen_at: datetime
+    acknowledged_at: datetime | None = None
+    resolved_at: datetime | None = None
+    external_fingerprint: str | None = None
     event_count: int = Field(ge=1)
     created_at: datetime
     updated_at: datetime
@@ -107,12 +118,15 @@ class IncidentListItem(BaseModel):
     event_count: int = Field(ge=1)
     first_seen_at: datetime
     last_seen_at: datetime
+    acknowledged_at: datetime | None = None
+    resolved_at: datetime | None = None
     created_at: datetime
     latest_triage_status: TriageRunStatus | None = None
     latest_root_cause: str | None = None
     latest_fallback_reason: str | None = None
     latest_tool_calls_count: int | None = Field(default=None, ge=0, le=3)
     latest_retrieval_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    human_verdict: HumanVerdict | None = None
 
 
 class IncidentListResponse(BaseModel):
@@ -129,3 +143,51 @@ class SimulateScenarioResponse(BaseModel):
     scenario: ScenarioName
     event_count: int = Field(ge=1)
     incidents_affected: int = Field(ge=1)
+
+
+class UpdateIncidentStatusRequest(BaseModel):
+    """Request payload for PATCH /api/v1/incidents/{incident_id}/status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: LifecycleTargetStatus
+
+
+class IncidentStatusUpdateResponse(BaseModel):
+    """Response payload returned after transitioning incident lifecycle status."""
+
+    id: UUID
+    status: IncidentStatus
+    acknowledged_at: datetime | None = None
+    resolved_at: datetime | None = None
+    updated_at: datetime
+
+
+class IncidentVerdictRequest(BaseModel):
+    """Request payload for POST /api/v1/incidents/{incident_id}/verdict."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: HumanVerdict
+    note: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            msg = "note must not contain NUL bytes."
+            raise ValueError(msg)
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class TriageVerdictResponse(BaseModel):
+    """Response payload confirming human review verdict recorded on latest triage run."""
+
+    triage_run_id: UUID
+    incident_id: UUID
+    human_verdict: HumanVerdict
+    verdict_note: str | None = None
+    verdict_at: datetime
