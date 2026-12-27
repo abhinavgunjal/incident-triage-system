@@ -10,6 +10,7 @@ import pytest
 
 from backend.app.config import Settings
 from backend.app.main import create_app
+from backend.app.services.embeddings import build_gemini_http_options
 from backend.app.services.redis_client import RedisQueueClient
 from backend.db.pool import check_db_health
 
@@ -22,7 +23,16 @@ def test_settings_defaults_and_secret_validation() -> None:
     assert settings.llm_model == "gemini-2.5-flash"
     assert settings.embedding_model == "gemini-embedding-001"
     assert settings.embedding_dim == 768
+    assert settings.agent_node_timeout_seconds == 30
     assert settings.cors_origins_list == ["http://localhost:3000"]
+
+    http_opts = build_gemini_http_options(30)
+    assert http_opts.timeout == 15000
+    assert http_opts.retry_options is not None
+    assert http_opts.retry_options.attempts == 4
+    assert 429 in (http_opts.retry_options.http_status_codes or [])
+    assert 503 in (http_opts.retry_options.http_status_codes or [])
+    assert build_gemini_http_options(1).timeout == 1000
 
     with pytest.raises(ValueError, match="DATABASE_URL"):
         settings.require_database_url()

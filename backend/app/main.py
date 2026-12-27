@@ -12,7 +12,6 @@ from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from google import genai
-from google.genai import types
 
 from backend.app.api.ingest import router as ingest_router
 from backend.app.api.simulate import router as simulate_router
@@ -20,6 +19,7 @@ from backend.app.api.stream import router as stream_router
 from backend.app.api.triage import router as triage_router
 from backend.app.config import Settings, get_settings
 from backend.app.models.incident import HealthResponse
+from backend.app.services.embeddings import build_gemini_http_options
 from backend.app.services.redis_client import RedisQueueClient
 from backend.db.pool import check_db_health, close_db_pool, create_db_pool
 
@@ -54,7 +54,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if gemini_key:
             app.state.gemini_client = genai.Client(
                 api_key=gemini_key,
-                http_options=types.HttpOptions(timeout=settings.agent_node_timeout_seconds * 1000),
+                http_options=build_gemini_http_options(settings.agent_node_timeout_seconds),
             )
         yield
     finally:

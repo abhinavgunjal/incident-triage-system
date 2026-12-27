@@ -16,6 +16,8 @@ from backend.agent.nodes import (
     AgentDependencies,
     _has_grounded_citations,
     _sanitize_untrusted_obj,
+    classify_incident_node,
+    compute_retrieval_confidence,
 )
 from backend.agent.state import (
     EvidenceCitation,
@@ -457,3 +459,134 @@ async def test_concurrent_triage_on_triaging_incident_raises_conflict() -> None:
     )
     with pytest.raises(IncidentConflictError):
         await run_incident_triage(incident_id, pool=pool, deps=deps)
+
+
+@pytest.mark.unit
+async def test_calibrated_confidence_punctuation_excerpt_and_non_fatal_notes() -> None:
+    strong_hit = _target_chunk()
+    weak_decoy_hit = RetrievedChunk(
+        id=uuid4(),
+        source_path="runbooks/09_disk_full_enospc.md",
+        title="Runbook: Disk Volume Exhaustion (ENOSPC)",
+        section="Root Cause",
+        chunk_index=1,
+        service_tags=["storage"],
+        content="Unrotated debug logs filled volume.",
+        metadata={},
+        rrf_score=(1.0 / 62.0) + (1.0 / 61.0),
+        vec_rank=2,
+        fts_rank=1,
+        cosine_similarity=0.6365,
+        fts_score=0.30,
+    )
+    assert compute_retrieval_confidence([strong_hit]) >= 0.80
+    assert compute_retrieval_confidence([weak_decoy_hit]) < 0.65
+
+    # classify_incident prioritizes ERROR/FATAL logs ahead of baseline INFO messages
+    cls_out = await classify_incident_node(
+        {  # type: ignore[arg-type]
+            "incident_id": str(uuid4()),
+            "fingerprint": "a" * 64,
+            "service": "checkout-api",
+            "environment": "production",
+            "severity": "sev1",
+            "title": "[checkout-api] PoolTimeoutError",
+            "sample_logs": [
+                {"level": "INFO", "message": "POST /api/v1/orders HTTP 201 OK"},
+                {
+                    "level": "ERROR",
+                    "error_type": "PoolTimeoutError",
+                    "message": "Failed to acquire DB connection within 5000ms",
+                },
+            ],
+            "timeline_events": [],
+        }
+    )
+    assert "Failed to acquire DB connection" in cls_out["query_text"]
+    assert "HTTP 201" not in cls_out["query_text"]
+
+    # Nested MCP payloads at depth=4 must survive sanitization intact
+    sanitized_history = _sanitize_untrusted_obj(
+        [
+            {
+                "tool_name": "check_service_metrics",
+                "output": {
+                    "service": "payment-worker",
+                    "dns_resolver": {"resolver": "10.96.0.10:53", "packet_loss_pct": 42.0},
+                },
+            }
+        ]
+    )
+    assert sanitized_history[0]["output"]["dns_resolver"]["packet_loss_pct"] == 42.0
+
+    # Excerpt beginning with short words or punctuation matches punctuation-normalized chunk
+    state_for_grounding = {
+        "retrieved_chunks": [
+            {
+                "title": "Runbook: Bad Deployment Upstream 502 Spike",
+                "source_path": "runbooks/03_bad_deploy_502.md",
+                "content": "Correlated `WorkerStartupCrash` after rollout causes 502.",
+            }
+        ],
+        "tool_history": [{"status": "ok", "tool_name": "get_recent_deploys", "output": {}}],
+        "sample_logs": [],
+    }
+    report_with_notes = RCAReport(
+        root_cause="Bad release v2.48.0 crashed workers.",
+        confidence=0.92,
+        is_sufficient_evidence=True,
+        evidence_summary=[
+            EvidenceCitation(
+                source_type="runbook",
+                source_ref="Runbook: Bad Deployment Upstream 502 Spike",
+                excerpt='If a rollout triggers "WorkerStartupCrash", edge-proxy returns 502.',
+            ),
+            EvidenceCitation(
+                source_type="mcp_tool",
+                source_ref="get_recent_deploys()",
+                excerpt="catalog-service v2.48.0 status=degraded",
+            ),
+        ],
+        recommended_actions=["Rollback to 4b1d8e0."],
+        contradictions_or_gaps=["edge-proxy itself had no config changes."],
+    )
+    assert _has_grounded_citations(report_with_notes, state_for_grounding) is True  # type: ignore[arg-type]
+
+    # Minor note in contradictions_or_gaps must NOT trigger false escalation when sufficient
+    incident_id = uuid4()
+    pool, _ = _mock_db_pool(incident_id=incident_id)
+    mock_retriever = MagicMock(spec=HybridRetriever)
+    mock_retriever.search = AsyncMock(return_value=[strong_hit])
+    mock_generate = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                parsed=MCPToolChoice(action="finish", rationale="Runbook + logs sufficient")
+            ),
+            SimpleNamespace(
+                parsed=RCAReport(
+                    root_cause="DB pool exhaustion from lock contention.",
+                    confidence=0.91,
+                    is_sufficient_evidence=True,
+                    evidence_summary=[
+                        EvidenceCitation(
+                            source_type="runbook",
+                            source_ref="Runbook: PostgreSQL Connection Pool Exhaustion",
+                            excerpt="Lock contention exhausts pool_size=20.",
+                        )
+                    ],
+                    recommended_actions=["Terminate blocking_pid=41892."],
+                    contradictions_or_gaps=["No recent schema deployment found."],
+                )
+            ),
+        ]
+    )
+    deps = AgentDependencies(
+        settings=Settings(_env_file=None),
+        retriever=mock_retriever,
+        mcp_server=mcp_server,
+        gemini_client=SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=mock_generate))
+        ),
+    )
+    res = await run_incident_triage(incident_id, pool=pool, deps=deps)
+    assert res["status"] == "completed"

@@ -43,7 +43,7 @@ class Settings(BaseSettings):
 
     # Bounded Agent & MCP Guardrails
     agent_max_tool_calls: int = Field(default=3, ge=1, le=3)
-    agent_node_timeout_seconds: int = Field(default=15, ge=1, le=120)
+    agent_node_timeout_seconds: int = Field(default=30, ge=1, le=120)
     retrieval_confidence_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
     mcp_transport: str = Field(default="stdio")
     mcp_read_only: bool = Field(default=True)

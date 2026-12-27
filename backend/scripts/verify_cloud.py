@@ -9,7 +9,7 @@ from google import genai
 from google.genai import types
 
 from backend.app.config import Settings, get_settings
-from backend.app.services.embeddings import GeminiEmbeddingClient
+from backend.app.services.embeddings import GeminiEmbeddingClient, build_gemini_http_options
 from backend.app.services.redis_client import RedisQueueClient
 from backend.db.pool import close_db_pool, create_db_pool
 
@@ -92,7 +92,7 @@ async def verify_gemini(settings: Settings) -> CloudCheckItem:
         api_key = settings.require_gemini_api_key()
         client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=settings.agent_node_timeout_seconds * 1000),
+            http_options=build_gemini_http_options(settings.agent_node_timeout_seconds),
         )
         embedder = GeminiEmbeddingClient(
             model=settings.embedding_model,

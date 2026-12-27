@@ -28,7 +28,7 @@ from backend.agent.nodes import (
 )
 from backend.agent.state import EvidenceCitation, MCPToolChoice, RCAReport, TriageState
 from backend.app.config import Settings, get_settings
-from backend.app.services.embeddings import GeminiEmbeddingClient
+from backend.app.services.embeddings import GeminiEmbeddingClient, build_gemini_http_options
 from backend.app.services.fingerprint import build_incident_title, compute_fingerprint
 from backend.app.services.retrieval import HybridRetriever, RetrievedChunk
 from backend.db.pool import close_db_pool, create_db_pool
@@ -729,7 +729,7 @@ async def run_benchmark(
         pool = await create_db_pool(settings)
         gemini_client = genai.Client(
             api_key=settings.require_gemini_api_key(),
-            http_options=types.HttpOptions(timeout=settings.agent_node_timeout_seconds * 1000),
+            http_options=build_gemini_http_options(settings.agent_node_timeout_seconds),
         )
         embedder = GeminiEmbeddingClient.from_settings(settings)
         baseline_retriever: Any = _VectorOnlyRetriever(pool, embedder)

@@ -13,6 +13,22 @@ from backend.app.config import Settings
 
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_EMBEDDING_DIM = 768
+DEFAULT_RETRY_STATUS_CODES: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
+
+
+def build_gemini_http_options(timeout_seconds: int | float) -> types.HttpOptions:
+    """Construct Google GenAI HTTP options with retry backoff within node timeout bounds."""
+    total_ms = max(1000, int(round(float(timeout_seconds) * 1000)))
+    per_attempt_ms = min(total_ms, max(12000, total_ms // 2))
+    return types.HttpOptions(
+        timeout=per_attempt_ms,
+        retry_options=types.HttpRetryOptions(
+            attempts=4,
+            initial_delay=1.5,
+            max_delay=8.0,
+            http_status_codes=list(DEFAULT_RETRY_STATUS_CODES),
+        ),
+    )
 
 
 class GeminiEmbeddingClient:
@@ -24,14 +40,17 @@ class GeminiEmbeddingClient:
         api_key: str | None = None,
         model: str = DEFAULT_EMBEDDING_MODEL,
         output_dimensionality: int = DEFAULT_EMBEDDING_DIM,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 30.0,
         client: Any | None = None,
     ) -> None:
         if client is None:
             if not api_key or not api_key.strip():
                 msg = "GEMINI_API_KEY is required when no prebuilt client is provided."
                 raise ValueError(msg)
-            self._client: Any = genai.Client(api_key=api_key.strip())
+            self._client: Any = genai.Client(
+                api_key=api_key.strip(),
+                http_options=build_gemini_http_options(timeout_seconds),
+            )
         else:
             self._client = client
         self._model = model

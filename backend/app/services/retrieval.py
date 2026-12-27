@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
@@ -13,6 +14,39 @@ from pydantic import BaseModel, Field
 from backend.app.services.embeddings import GeminiEmbeddingClient
 
 DEFAULT_RRF_K = 60
+DEFAULT_FTS_MAX_TOKENS = 24
+_ALLOWED_SHORT_FTS_TOKENS = frozenset({"db", "io", "ip", "v1", "v2"})
+_FTS_STOPWORDS = frozenset(
+    {
+        "after",
+        "all",
+        "and",
+        "are",
+        "before",
+        "between",
+        "completed",
+        "during",
+        "for",
+        "from",
+        "http",
+        "into",
+        "not",
+        "over",
+        "prior",
+        "that",
+        "the",
+        "this",
+        "under",
+        "using",
+        "was",
+        "were",
+        "when",
+        "while",
+        "with",
+        "within",
+        "without",
+    }
+)
 
 HYBRID_SEARCH_SQL = """
 WITH vector_search AS (
@@ -30,11 +64,15 @@ fts_search AS (
     SELECT
         id,
         ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(content_tsv, plainto_tsquery('english', $2)) DESC
+            ORDER BY ts_rank_cd(content_tsv, to_tsquery('english', NULLIF($2, ''))) DESC
         ) AS fts_rank,
-        ts_rank_cd(content_tsv, plainto_tsquery('english', $2))::double precision AS fts_score
+        ts_rank_cd(
+            content_tsv,
+            to_tsquery('english', NULLIF($2, ''))
+        )::double precision AS fts_score
     FROM runbook_chunks
-    WHERE content_tsv @@ plainto_tsquery('english', $2)
+    WHERE NULLIF($2, '') IS NOT NULL
+      AND content_tsv @@ to_tsquery('english', NULLIF($2, ''))
       AND ($6::text IS NULL OR $6 = ANY(service_tags))
     ORDER BY fts_score DESC
     LIMIT $3
@@ -90,6 +128,31 @@ class RetrievedChunk(BaseModel):
     fts_rank: int | None = None
     cosine_similarity: float | None = None
     fts_score: float | None = None
+
+
+def build_or_tsquery(
+    raw_query: str,
+    *,
+    max_tokens: int = DEFAULT_FTS_MAX_TOKENS,
+) -> str:
+    """Build a safe OR-token tsquery string from deduplicated alphanumeric symptom keywords."""
+    if max_tokens < 1:
+        msg = f"max_tokens must be >= 1, got {max_tokens}"
+        raise ValueError(msg)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for token in re.findall(r"[a-z0-9]+", raw_query.lower()):
+        if token in _FTS_STOPWORDS:
+            continue
+        if len(token) < 3 and token not in _ALLOWED_SHORT_FTS_TOKENS:
+            continue
+        if token in seen:
+            continue
+        seen.add(token)
+        tokens.append(token)
+        if len(tokens) >= max_tokens:
+            break
+    return " | ".join(tokens)
 
 
 def compute_rrf_score(
@@ -172,11 +235,12 @@ class HybridRetriever:
             vector = [float(v) for v in query_embedding]
 
         per_leg_limit = candidate_limit or max(top_k * 4, 20)
+        fts_query = build_or_tsquery(cleaned_query)
         async with self._pool.acquire(timeout=5.0) as conn:
             rows = await conn.fetch(
                 HYBRID_SEARCH_SQL,
                 vector,
-                cleaned_query,
+                fts_query,
                 per_leg_limit,
                 top_k,
                 rrf_k,

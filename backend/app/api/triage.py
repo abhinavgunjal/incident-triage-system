@@ -10,7 +10,6 @@ from uuid import UUID
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from google import genai
-from google.genai import types
 
 from backend.agent.graph import (
     IncidentConflictError,
@@ -27,7 +26,7 @@ from backend.app.models.triage import (
     TimelineEvent,
     TriageRunResponse,
 )
-from backend.app.services.embeddings import GeminiEmbeddingClient
+from backend.app.services.embeddings import GeminiEmbeddingClient, build_gemini_http_options
 from backend.app.services.retrieval import HybridRetriever
 from backend.db.pool import get_db_pool
 from backend.mcp_server.server import mcp_server
@@ -145,10 +144,9 @@ async def _get_or_create_gemini_client(request: Request, settings: Settings) -> 
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="LLM client is not configured.",
             ) from exc
-        timeout_ms = settings.agent_node_timeout_seconds * 1000
         client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
+            http_options=build_gemini_http_options(settings.agent_node_timeout_seconds),
         )
         request.app.state.gemini_client = client
         return client

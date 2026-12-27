@@ -15,6 +15,7 @@ from backend.app.services.retrieval import (
     DEFAULT_RRF_K,
     HYBRID_SEARCH_SQL,
     HybridRetriever,
+    build_or_tsquery,
     compute_rrf_score,
 )
 from backend.scripts.seed_runbooks import (
@@ -99,11 +100,18 @@ def test_rrf_fusion_math_and_hybrid_sql_structure() -> None:
     assert "WITH vector_search AS" in HYBRID_SEARCH_SQL
     assert "fts_search AS" in HYBRID_SEARCH_SQL
     assert "embedding <=> $1" in HYBRID_SEARCH_SQL
-    assert "plainto_tsquery('english', $2)" in HYBRID_SEARCH_SQL
+    assert "to_tsquery('english', NULLIF($2, ''))" in HYBRID_SEARCH_SQL
     assert "FULL OUTER JOIN fts_search" in HYBRID_SEARCH_SQL
     assert "$5::integer" in HYBRID_SEARCH_SQL
     assert "LIMIT $4" in HYBRID_SEARCH_SQL
     assert "{" not in HYBRID_SEARCH_SQL
+
+    # OR-token builder deduplicates keywords, drops stopwords, and falls back safely
+    assert (
+        build_or_tsquery("PoolTimeoutError from checkout-api on db and PoolTimeoutError!")
+        == "pooltimeouterror | checkout | api | db"
+    )
+    assert build_or_tsquery("--- !!! :::") == ""
 
 
 @pytest.mark.unit
@@ -150,7 +158,7 @@ async def test_hybrid_retriever_executes_parameterized_query_and_returns_citatio
     fetch_args = conn.fetch.await_args.args
     assert fetch_args[0] == HYBRID_SEARCH_SQL
     assert len(fetch_args[1]) == 768
-    assert fetch_args[2] == "PoolTimeoutError checkout-api"
+    assert fetch_args[2] == "pooltimeouterror | checkout | api"
     assert fetch_args[3] == 20
     assert fetch_args[4] == 5
     assert fetch_args[5] == 60
