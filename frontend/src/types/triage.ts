@@ -93,7 +93,38 @@ export interface TriageRunResponse {
   verdict_at: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  estimated_cost_usd: number | null;
+  trace_id: string | null;
   created_at: string;
+}
+
+export interface ServiceAccuracyMetric {
+  service: string;
+  runs: number;
+  confirmed: number;
+  overridden: number;
+  accuracy_pct: number | null;
+}
+
+export interface MetricsOverviewResponse {
+  total_incidents: number;
+  total_runs: number;
+  completed_runs: number;
+  escalated_runs: number;
+  timed_out_runs: number;
+  median_latency_ms: number | null;
+  p95_latency_ms: number | null;
+  avg_mcp_tool_calls: number;
+  verdicts_total: number;
+  verdicts_confirmed: number;
+  verdicts_overridden: number;
+  confirmed_accuracy_pct: number | null;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  avg_tokens_per_run: number;
+  estimated_total_cost_usd: number;
+  estimated_avg_cost_usd: number;
+  by_service: ServiceAccuracyMetric[];
 }
 
 export interface IncidentListItem {
@@ -227,6 +258,10 @@ export interface RcaPresentationState {
   humanVerdict: HumanVerdict | null;
   verdictNote: string | null;
   verdictAt: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  estimatedCostUsd: number | null;
+  traceId: string | null;
   latencyMs: number | null;
 }
 

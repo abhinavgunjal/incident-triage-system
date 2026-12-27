@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { IncidentsSidebar } from "@/components/IncidentsSidebar";
+import { MetricsBar } from "@/components/MetricsBar";
 import { RcaCard } from "@/components/RcaCard";
 import { SimulatorBar } from "@/components/SimulatorBar";
 import { TriageTimeline } from "@/components/TriageTimeline";
@@ -10,6 +11,7 @@ import { useTriageStream } from "@/hooks/useTriageStream";
 import {
   fetchHealthStatus,
   fetchIncidents,
+  fetchMetricsOverview,
   simulateScenario,
   submitIncidentVerdict,
   updateIncidentStatus,
@@ -20,6 +22,7 @@ import type {
   IncidentListFilters,
   IncidentListItem,
   LifecycleTargetStatus,
+  MetricsOverviewResponse,
   ScenarioId,
 } from "@/types/triage";
 
@@ -34,10 +37,27 @@ export function TriageDashboard() {
   const [isLoadingIncidents, setIsLoadingIncidents] = useState(true);
   const [incidentsError, setIncidentsError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthStatusResponse | null>(null);
+  const [metrics, setMetrics] = useState<MetricsOverviewResponse | null>(null);
+  const [isLoadingMetrics, setIsLoadingMetrics] = useState(true);
 
   const [activeScenario, setActiveScenario] = useState<ScenarioId | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const refreshMetrics = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const overview = await fetchMetricsOverview(signal);
+      if (!signal?.aborted) {
+        setMetrics(overview);
+      }
+    } catch {
+      // Metrics strip degrades gracefully if DB is temporarily unreachable.
+    } finally {
+      if (!signal?.aborted) {
+        setIsLoadingMetrics(false);
+      }
+    }
+  }, []);
 
   const refreshIncidents = useCallback(
     async (activeFilters: IncidentListFilters, signal?: AbortSignal) => {
@@ -92,6 +112,7 @@ export function TriageDashboard() {
   } = useTriageStream({
     onComplete: () => {
       void refreshIncidents(filters);
+      void refreshMetrics();
     },
   });
 
@@ -102,6 +123,7 @@ export function TriageDashboard() {
       const [healthResult] = await Promise.all([
         fetchHealthStatus(controller.signal),
         refreshIncidents({ limit: 20 }, controller.signal),
+        refreshMetrics(controller.signal),
       ]);
       if (!controller.signal.aborted) {
         setHealth(healthResult);
@@ -110,7 +132,7 @@ export function TriageDashboard() {
 
     void loadInitial();
     return () => controller.abort();
-  }, [refreshIncidents]);
+  }, [refreshIncidents, refreshMetrics]);
 
   const handleSimulate = useCallback(
     async (scenario: ScenarioId) => {
@@ -176,19 +198,22 @@ export function TriageDashboard() {
           verdictAt: saved.verdict_at,
         });
         void refreshIncidents(filters);
+        void refreshMetrics();
       } catch (error) {
         setActionError(
           error instanceof Error ? error.message : "Failed to record verdict.",
         );
       }
     },
-    [applyVerdictUpdate, filters, refreshIncidents],
+    [applyVerdictUpdate, filters, refreshIncidents, refreshMetrics],
   );
 
   const combinedBannerError = actionError ?? streamError;
 
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-4 px-4 py-5 sm:px-6">
+      <MetricsBar metrics={metrics} isLoading={isLoadingMetrics} />
+
       <SimulatorBar
         activeScenario={activeScenario}
         isSimulating={isSimulating}

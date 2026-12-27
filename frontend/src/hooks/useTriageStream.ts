@@ -136,6 +136,10 @@ function buildStateFromDetail(detail: IncidentDetailResponse): {
     humanVerdict: run?.human_verdict ?? null,
     verdictNote: run?.verdict_note ?? null,
     verdictAt: run?.verdict_at ?? null,
+    inputTokens: run?.input_tokens ?? null,
+    outputTokens: run?.output_tokens ?? null,
+    estimatedCostUsd: run?.estimated_cost_usd ?? null,
+    traceId: run?.trace_id ?? null,
     latencyMs: run?.latency_ms ?? null,
   };
 
@@ -177,6 +181,10 @@ function createInitialRca(incidentId: string, replayed: boolean): RcaPresentatio
     humanVerdict: null,
     verdictNote: null,
     verdictAt: null,
+    inputTokens: null,
+    outputTokens: null,
+    estimatedCostUsd: null,
+    traceId: null,
     latencyMs: null,
   };
 }
@@ -241,6 +249,10 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
               humanVerdict: run?.human_verdict ?? prev.humanVerdict,
               verdictNote: run?.verdict_note ?? prev.verdictNote,
               verdictAt: run?.verdict_at ?? prev.verdictAt,
+              inputTokens: run?.input_tokens ?? prev.inputTokens,
+              outputTokens: run?.output_tokens ?? prev.outputTokens,
+              estimatedCostUsd: run?.estimated_cost_usd ?? prev.estimatedCostUsd,
+              traceId: run?.trace_id ?? prev.traceId,
             }
           : prev,
       );
@@ -576,6 +588,22 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
                 humanVerdict: prev?.humanVerdict ?? null,
                 verdictNote: prev?.verdictNote ?? null,
                 verdictAt: prev?.verdictAt ?? null,
+                inputTokens:
+                  typeof data.input_tokens === "number"
+                    ? data.input_tokens
+                    : prev?.inputTokens ?? null,
+                outputTokens:
+                  typeof data.output_tokens === "number"
+                    ? data.output_tokens
+                    : prev?.outputTokens ?? null,
+                estimatedCostUsd:
+                  typeof data.estimated_cost_usd === "number"
+                    ? data.estimated_cost_usd
+                    : prev?.estimatedCostUsd ?? null,
+                traceId:
+                  typeof data.trace_id === "string"
+                    ? data.trace_id
+                    : prev?.traceId ?? null,
                 latencyMs:
                   typeof data.latency_ms === "number"
                     ? data.latency_ms

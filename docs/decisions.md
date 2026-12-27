@@ -132,6 +132,17 @@
   - Surface numbered glass-box citation panels (`[1]`, `[2]`), expandable MCP inputs/outputs, lifecycle controls (`Acknowledge`/`Resolve`/`Reopen`), human verdicts (`Confirm RCA`/`Override RCA`), faceted sidebar filters, and strict CSP/security response headers in `frontend/next.config.ts`.
 - **Consequences**: Transient disconnects resume losslessly without re-running LangGraph or duplicating events, rate-limit `429` errors stop gracefully, and operators can inspect full runbook/MCP provenance and record review verdicts end to end.
 
+## ADR-017: OpenTelemetry GenAI Instrumentation, Token Cost Ledger, and Closed-Loop Observability
+- **Date**: 2026-12-27
+- **Status**: Accepted
+- **Context**: Production incident-triage agents require end-to-end distributed trace visibility across agent turns, LLM generations, and diagnostic tool invocations without coupling runtime availability to an external collector or leaking raw logs/prompts/PII into telemetry. Operators also need deterministic per-run token caps, optional daily spend protection, and closed-loop verdict accuracy analytics.
+- **Decision**:
+  - Instrument `run_triage_graph` and live SSE producer loops in `backend/agent/graph.py` with an isolated SDK `TracerProvider` emitting GenAI semantic convention spans (`invoke_agent` parent wrapping `chat` and `execute_tool` children) and propagating W3C `traceparent` via a `ContextVar` into in-process MCP tools. Omit network OTLP export by default so free-tier Render and CI execute with zero external collector dependencies, and forbid recording prompts, completions, raw logs, or PII on spans.
+  - Persist the W3C hex `trace_id` inside `triage_runs.timeline_events` metadata rather than adding an extra schema migration while leveraging Alembic `0002` columns `triage_runs.input_tokens` and `triage_runs.output_tokens` directly from Gemini `usage_metadata`.
+  - Add pure cost estimation (`estimate_run_cost_usd`), enforce a hard per-run token ceiling (`MAX_TOKENS_PER_RUN`, default `25000`) directly in graph routing (`route_after_diagnose`) and `generate_rca_node`, and guard write/simulate routes with an optional Redis daily token budget (`DAILY_TOKEN_BUDGET`, single `INCRBY` + `EXPIRE 86400`, fail-open when Redis is unavailable).
+  - Expose bounded scalar + grouped aggregate SQL via `GET /api/v1/metrics/overview` (median/p95 latency, avg MCP calls, closed-loop verdict accuracy overall and by service, and estimated USD spend) surfaced in the dashboard telemetry strip (`MetricsBar`) alongside copyable per-run `trace_id` chips in `RcaCard`.
+- **Consequences**: Every triage run carries verifiable latency, cost, and W3C trace provenance without schema churn or network fragility, token runaway is deterministically halted in Python, and closed-loop human confirmation rates are measurable live.
+
 
 
 

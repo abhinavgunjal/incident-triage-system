@@ -110,9 +110,31 @@ class WriteRateLimitMiddleware:
         state = getattr(app, "state", None)
         settings = getattr(state, "settings", None)
         limit = int(getattr(settings, "rate_limit_per_minute", 20))
+        daily_budget = int(getattr(settings, "daily_token_budget", 0))
         redis_client = _resolve_redis_client(app)
 
         if redis_client is not None:
+            if daily_budget > 0:
+                budget_fn = getattr(redis_client, "check_daily_token_budget", None)
+                if callable(budget_fn):
+                    try:
+                        maybe_budget = budget_fn(budget=daily_budget)
+                        if inspect.isawaitable(maybe_budget):
+                            budget_ok, retry_after_budget = await maybe_budget
+                            if not budget_ok:
+                                await _send_429_response(
+                                    send,
+                                    retry_after=retry_after_budget,
+                                    detail="Daily token budget exceeded. Try again tomorrow.",
+                                )
+                                return
+                    except Exception as exc:
+                        logger.warning(
+                            "Redis daily budget check failing open (%s) for path=%s",
+                            type(exc).__name__,
+                            path,
+                        )
+
             check_fn = getattr(redis_client, "check_rate_limit", None)
             if callable(check_fn):
                 client_ip = _extract_client_ip(scope)
@@ -134,9 +156,14 @@ class WriteRateLimitMiddleware:
         await self._app(scope, receive, send)
 
 
-async def _send_429_response(send: Send, *, retry_after: int) -> None:
+async def _send_429_response(
+    send: Send,
+    *,
+    retry_after: int,
+    detail: str = "Rate limit exceeded. Try again later.",
+) -> None:
     """Emit HTTP 429 Too Many Requests with Retry-After header."""
-    body = json.dumps({"detail": "Rate limit exceeded. Try again later."}).encode("utf-8")
+    body = json.dumps({"detail": detail}).encode("utf-8")
     await send(
         {
             "type": "http.response.start",

@@ -14,6 +14,7 @@ from google import genai
 from backend.agent.graph import (
     IncidentConflictError,
     IncidentNotFoundError,
+    extract_trace_id_from_timeline,
     run_incident_triage,
 )
 from backend.agent.nodes import AgentDependencies
@@ -31,7 +32,9 @@ from backend.app.models.triage import (
     TriageVerdictResponse,
     UpdateIncidentStatusRequest,
 )
+from backend.app.observability.cost import estimate_run_cost_usd
 from backend.app.services.embeddings import GeminiEmbeddingClient, build_gemini_http_options
+from backend.app.services.redis_client import RedisQueueClient, get_redis_client
 from backend.app.services.retrieval import HybridRetriever
 from backend.db.pool import get_db_pool
 from backend.mcp_server.server import mcp_server
@@ -302,6 +305,17 @@ async def list_incidents(
     return IncidentListResponse(count=len(items), incidents=items)
 
 
+def _resolve_optional_redis(request: Request) -> RedisQueueClient | None:
+    """Resolve RedisQueueClient safely without failing if Redis is omitted."""
+    override = request.app.dependency_overrides.get(get_redis_client)
+    if override is not None:
+        try:
+            return override()  # type: ignore[no-any-return]
+        except Exception:
+            return None
+    return getattr(request.app.state, "redis_client", None)
+
+
 @router.post(
     "/incidents/{incident_id}/triage",
     response_model=TriageRunResponse,
@@ -315,12 +329,19 @@ async def list_incidents(
 )
 async def trigger_incident_triage(
     incident_id: UUID,
+    request: Request,
     pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
     deps: Annotated[AgentDependencies, Depends(get_agent_dependencies)],
 ) -> TriageRunResponse:
     """Trigger bounded LangGraph triage for an incident and return the recorded run."""
+    redis_client = _resolve_optional_redis(request)
     try:
-        result = await run_incident_triage(incident_id, pool=pool, deps=deps)
+        result = await run_incident_triage(
+            incident_id,
+            pool=pool,
+            deps=deps,
+            redis_client=redis_client,
+        )
     except IncidentNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except IncidentConflictError as exc:
@@ -338,6 +359,7 @@ async def trigger_incident_triage(
 )
 async def get_incident_detail(
     incident_id: UUID,
+    request: Request,
     pool: Annotated[asyncpg.Pool, Depends(get_db_pool)],
 ) -> IncidentDetailResponse:
     """Fetch incident metadata alongside its latest triage run and timeline."""
@@ -357,6 +379,17 @@ async def get_incident_detail(
         timeline_events = [TimelineEvent.model_validate(item) for item in raw_timeline]
         raw_citations = _decode_json_list(run_row["evidence_summary"])
         citations = [EvidenceCitation.model_validate(item) for item in raw_citations]
+        settings: Settings | None = getattr(request.app.state, "settings", None)
+        model_name = settings.llm_model if settings is not None else None
+        raw_in_tok = _optional_col(run_row, "input_tokens")
+        raw_out_tok = _optional_col(run_row, "output_tokens")
+        in_tokens = int(raw_in_tok) if raw_in_tok is not None else None
+        out_tokens = int(raw_out_tok) if raw_out_tok is not None else None
+        estimated_cost = (
+            estimate_run_cost_usd(model_name, in_tokens or 0, out_tokens or 0)
+            if (in_tokens is not None or out_tokens is not None)
+            else None
+        )
         latest_run = TriageRunResponse(
             triage_run_id=run_row["id"],
             incident_id=run_row["incident_id"],
@@ -381,8 +414,10 @@ async def get_incident_detail(
             human_verdict=_optional_col(run_row, "human_verdict"),
             verdict_note=_optional_col(run_row, "verdict_note"),
             verdict_at=_optional_col(run_row, "verdict_at"),
-            input_tokens=_optional_col(run_row, "input_tokens"),
-            output_tokens=_optional_col(run_row, "output_tokens"),
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
+            estimated_cost_usd=estimated_cost,
+            trace_id=extract_trace_id_from_timeline(raw_timeline),
             created_at=run_row["created_at"],
         )
 

@@ -26,6 +26,13 @@ from backend.agent.state import (
     build_validated_mcp_arguments,
 )
 from backend.app.config import Settings
+from backend.app.observability.cost import extract_gemini_usage
+from backend.app.observability.tracing import (
+    finalize_tool_span,
+    record_llm_usage_on_span,
+    start_execute_tool_span,
+    start_llm_chat_span,
+)
 from backend.app.services.retrieval import DEFAULT_RRF_K, HybridRetriever, RetrievedChunk
 from backend.mcp_server.server import invoke_mcp_tool
 
@@ -397,6 +404,23 @@ async def diagnose_with_mcp_node(
     if current_count >= max_calls:
         return {"diagnosis_complete": True}
 
+    in_total = int(state.get("input_tokens", 0) or 0)
+    out_total = int(state.get("output_tokens", 0) or 0)
+    max_tokens = deps.settings.max_tokens_per_run
+    if in_total + out_total >= max_tokens:
+        timeline = _append_timeline(
+            state,
+            step="diagnose_with_mcp",
+            status="escalated",
+            detail=f"Per-run token cap ({max_tokens}) reached; halting extra MCP calls",
+            metadata={"total_tokens": in_total + out_total, "reason": "max_tokens_per_run"},
+        )
+        return {
+            "diagnosis_complete": True,
+            "budget_exceeded": True,
+            "timeline_events": timeline,
+        }
+
     timeout = float(deps.settings.agent_node_timeout_seconds)
     compact_chunks = [
         {
@@ -428,15 +452,25 @@ async def diagnose_with_mcp_node(
         temperature=0.0,
     )
 
+    in_tok = 0
+    out_tok = 0
     try:
-        response = await asyncio.wait_for(
-            deps.gemini_client.aio.models.generate_content(
-                model=deps.settings.llm_model,
-                contents=prompt,
-                config=config,
-            ),
-            timeout=timeout,
-        )
+        with start_llm_chat_span(request_model=deps.settings.llm_model) as chat_span:
+            response = await asyncio.wait_for(
+                deps.gemini_client.aio.models.generate_content(
+                    model=deps.settings.llm_model,
+                    contents=prompt,
+                    config=config,
+                ),
+                timeout=timeout,
+            )
+            in_tok, out_tok, resp_model = extract_gemini_usage(response)
+            record_llm_usage_on_span(
+                chat_span,
+                response_model=resp_model or deps.settings.llm_model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
         choice: MCPToolChoice = _parse_structured_response(response, MCPToolChoice)
     except TimeoutError:
         timeline = _append_timeline(
@@ -448,17 +482,31 @@ async def diagnose_with_mcp_node(
         return {
             "final_status": "timed_out",
             "error_detail": "diagnose_with_mcp LLM step timed out",
+            "input_tokens": in_total + in_tok,
+            "output_tokens": out_total + out_tok,
             "timeline_events": timeline,
         }
     except (ValidationError, ValueError):
         logger.exception("Invalid Gemini tool-choice payload for %s", state.get("incident_id"))
+        next_in = in_total + in_tok
+        next_out = out_total + out_tok
         timeline = _append_timeline(
             state,
             step="diagnose_with_mcp",
             status="failed",
             detail="Invalid structured tool choice from model; finalizing diagnosis",
         )
-        return {"diagnosis_complete": True, "timeline_events": timeline}
+        return {
+            "diagnosis_complete": True,
+            "input_tokens": next_in,
+            "output_tokens": next_out,
+            "budget_exceeded": (next_in + next_out) >= max_tokens,
+            "timeline_events": timeline,
+        }
+
+    next_in = in_total + in_tok
+    next_out = out_total + out_tok
+    hit_budget = (next_in + next_out) >= max_tokens
 
     if choice.action == "finish" or choice.tool_name is None:
         timeline = _append_timeline(
@@ -468,7 +516,29 @@ async def diagnose_with_mcp_node(
             detail=f"Finished MCP diagnostics after {current_count} tool call(s)",
             metadata={"rationale": _sanitize_untrusted_text(choice.rationale, max_chars=256)},
         )
-        return {"diagnosis_complete": True, "timeline_events": timeline}
+        return {
+            "diagnosis_complete": True,
+            "input_tokens": next_in,
+            "output_tokens": next_out,
+            "budget_exceeded": hit_budget,
+            "timeline_events": timeline,
+        }
+
+    if hit_budget:
+        timeline = _append_timeline(
+            state,
+            step="diagnose_with_mcp",
+            status="escalated",
+            detail=f"Per-run token cap ({max_tokens}) reached; halting extra MCP calls",
+            metadata={"total_tokens": next_in + next_out, "reason": "max_tokens_per_run"},
+        )
+        return {
+            "diagnosis_complete": True,
+            "budget_exceeded": True,
+            "input_tokens": next_in,
+            "output_tokens": next_out,
+            "timeline_events": timeline,
+        }
 
     new_count = current_count + 1
     started_ns = time.perf_counter_ns()
@@ -504,64 +574,80 @@ async def diagnose_with_mcp_node(
             "tool_calls_count": new_count,
             "tool_history": [*state.get("tool_history", []), record.model_dump(mode="json")],
             "diagnosis_complete": new_count >= max_calls,
+            "input_tokens": next_in,
+            "output_tokens": next_out,
             "timeline_events": timeline,
         }
 
-    try:
-        output = await asyncio.wait_for(
-            invoke_mcp_tool(deps.mcp_server, tool_name, validated_args),
-            timeout=timeout,
-        )
-    except TimeoutError:
-        elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
-        record = ToolCallRecord(
-            call_index=new_count,
-            tool_name=tool_name,
-            arguments=validated_args,
-            output={"error": "tool call timed out"},
-            latency_ms=elapsed_ms,
-            status="timed_out",
-        )
-        timeline = _append_timeline(
-            state,
-            step="diagnose_with_mcp",
-            status="timed_out",
-            detail=f"MCP tool '{tool_name}' timed out after {timeout:.0f}s",
-            metadata={"tool_name": tool_name, "call_index": new_count},
-        )
-        return {
-            "tool_calls_count": new_count,
-            "tool_history": [*state.get("tool_history", []), record.model_dump(mode="json")],
-            "final_status": "timed_out",
-            "error_detail": f"MCP tool {tool_name} timed out",
-            "timeline_events": timeline,
-        }
-    except (ToolError, ValueError, RuntimeError):
-        logger.exception("MCP tool '%s' execution error", tool_name)
-        elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
-        record = ToolCallRecord(
-            call_index=new_count,
-            tool_name=tool_name,
-            arguments=validated_args,
-            output={"error": "MCP tool execution failed."},
-            latency_ms=elapsed_ms,
-            status="validation_error",
-        )
-        timeline = _append_timeline(
-            state,
-            step="diagnose_with_mcp",
-            status="failed",
-            detail=f"MCP tool '{tool_name}' failed safely",
-            metadata={"tool_name": tool_name, "call_index": new_count},
-        )
-        return {
-            "tool_calls_count": new_count,
-            "tool_history": [*state.get("tool_history", []), record.model_dump(mode="json")],
-            "diagnosis_complete": new_count >= max_calls,
-            "timeline_events": timeline,
-        }
+    with start_execute_tool_span(tool_name) as (tool_span, traceparent):
+        try:
+            output = await asyncio.wait_for(
+                invoke_mcp_tool(
+                    deps.mcp_server,
+                    tool_name,
+                    validated_args,
+                    traceparent=traceparent,
+                ),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+            finalize_tool_span(tool_span, latency_ms=elapsed_ms, tool_status="timed_out")
+            record = ToolCallRecord(
+                call_index=new_count,
+                tool_name=tool_name,
+                arguments=validated_args,
+                output={"error": "tool call timed out"},
+                latency_ms=elapsed_ms,
+                status="timed_out",
+            )
+            timeline = _append_timeline(
+                state,
+                step="diagnose_with_mcp",
+                status="timed_out",
+                detail=f"MCP tool '{tool_name}' timed out after {timeout:.0f}s",
+                metadata={"tool_name": tool_name, "call_index": new_count},
+            )
+            return {
+                "tool_calls_count": new_count,
+                "tool_history": [*state.get("tool_history", []), record.model_dump(mode="json")],
+                "final_status": "timed_out",
+                "error_detail": f"MCP tool {tool_name} timed out",
+                "input_tokens": next_in,
+                "output_tokens": next_out,
+                "timeline_events": timeline,
+            }
+        except (ToolError, ValueError, RuntimeError):
+            logger.exception("MCP tool '%s' execution error", tool_name)
+            elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+            finalize_tool_span(tool_span, latency_ms=elapsed_ms, tool_status="validation_error")
+            record = ToolCallRecord(
+                call_index=new_count,
+                tool_name=tool_name,
+                arguments=validated_args,
+                output={"error": "MCP tool execution failed."},
+                latency_ms=elapsed_ms,
+                status="validation_error",
+            )
+            timeline = _append_timeline(
+                state,
+                step="diagnose_with_mcp",
+                status="failed",
+                detail=f"MCP tool '{tool_name}' failed safely",
+                metadata={"tool_name": tool_name, "call_index": new_count},
+            )
+            return {
+                "tool_calls_count": new_count,
+                "tool_history": [*state.get("tool_history", []), record.model_dump(mode="json")],
+                "diagnosis_complete": new_count >= max_calls,
+                "input_tokens": next_in,
+                "output_tokens": next_out,
+                "timeline_events": timeline,
+            }
 
-    elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+        elapsed_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
+        finalize_tool_span(tool_span, latency_ms=elapsed_ms, tool_status="ok")
+
     record = ToolCallRecord(
         call_index=new_count,
         tool_name=tool_name,
@@ -586,6 +672,8 @@ async def diagnose_with_mcp_node(
         "tool_calls_count": new_count,
         "tool_history": [*state.get("tool_history", []), record.model_dump(mode="json")],
         "diagnosis_complete": new_count >= max_calls,
+        "input_tokens": next_in,
+        "output_tokens": next_out,
         "timeline_events": timeline,
     }
 
@@ -595,6 +683,23 @@ async def generate_rca_node(
     deps: AgentDependencies,
 ) -> dict[str, Any]:
     """Synthesize structured RCAReport citing retrieved runbooks and MCP outputs."""
+    in_total = int(state.get("input_tokens", 0) or 0)
+    out_total = int(state.get("output_tokens", 0) or 0)
+    max_tokens = deps.settings.max_tokens_per_run
+    if state.get("budget_exceeded") or (in_total + out_total) >= max_tokens:
+        timeline = _append_timeline(
+            state,
+            step="generate_rca",
+            status="escalated",
+            detail=f"Per-run token cap ({max_tokens}) exceeded; escalating cleanly",
+            metadata={"total_tokens": in_total + out_total, "reason": "max_tokens_per_run"},
+        )
+        return {
+            "rca_report": None,
+            "budget_exceeded": True,
+            "timeline_events": timeline,
+        }
+
     timeout = float(deps.settings.agent_node_timeout_seconds)
     compact_chunks = [
         {
@@ -627,15 +732,25 @@ async def generate_rca_node(
         temperature=0.0,
     )
 
+    in_tok = 0
+    out_tok = 0
     try:
-        response = await asyncio.wait_for(
-            deps.gemini_client.aio.models.generate_content(
-                model=deps.settings.llm_model,
-                contents=prompt,
-                config=config,
-            ),
-            timeout=timeout,
-        )
+        with start_llm_chat_span(request_model=deps.settings.llm_model) as chat_span:
+            response = await asyncio.wait_for(
+                deps.gemini_client.aio.models.generate_content(
+                    model=deps.settings.llm_model,
+                    contents=prompt,
+                    config=config,
+                ),
+                timeout=timeout,
+            )
+            in_tok, out_tok, resp_model = extract_gemini_usage(response)
+            record_llm_usage_on_span(
+                chat_span,
+                response_model=resp_model or deps.settings.llm_model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+            )
         report: RCAReport = _parse_structured_response(response, RCAReport)
     except TimeoutError:
         timeline = _append_timeline(
@@ -647,6 +762,8 @@ async def generate_rca_node(
         return {
             "final_status": "timed_out",
             "error_detail": "generate_rca timed out",
+            "input_tokens": in_total + in_tok,
+            "output_tokens": out_total + out_tok,
             "timeline_events": timeline,
         }
     except (ValidationError, ValueError):
@@ -657,8 +774,15 @@ async def generate_rca_node(
             status="escalated",
             detail="Model returned invalid RCA structure; routing to escalation fallback",
         )
-        return {"rca_report": None, "timeline_events": timeline}
+        return {
+            "rca_report": None,
+            "input_tokens": in_total + in_tok,
+            "output_tokens": out_total + out_tok,
+            "timeline_events": timeline,
+        }
 
+    next_in = in_total + in_tok
+    next_out = out_total + out_tok
     threshold = deps.settings.retrieval_confidence_threshold
     retrieval_ok = state.get("retrieval_confidence", 0.0) >= threshold
     grounded = (
@@ -677,6 +801,8 @@ async def generate_rca_node(
         )
         return {
             "rca_report": None,
+            "input_tokens": next_in,
+            "output_tokens": next_out,
             "timeline_events": timeline,
         }
 
@@ -690,6 +816,8 @@ async def generate_rca_node(
     return {
         "rca_report": report.model_dump(mode="json"),
         "final_status": "completed",
+        "input_tokens": next_in,
+        "output_tokens": next_out,
         "timeline_events": timeline,
     }
 

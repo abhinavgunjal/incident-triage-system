@@ -26,6 +26,9 @@ from backend.agent.nodes import (
     retrieve_runbooks_node,
 )
 from backend.agent.state import TriageRunStatus, TriageState
+from backend.app.observability.cost import estimate_run_cost_usd
+from backend.app.observability.tracing import start_invoke_agent_span
+from backend.app.services.redis_client import RedisQueueClient
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,8 @@ SELECT
     recommended_actions,
     timeline_events,
     fallback_reason,
+    input_tokens,
+    output_tokens,
     started_at,
     completed_at,
     latency_ms,
@@ -106,7 +111,9 @@ SET
     timeline_events = $8::jsonb,
     fallback_reason = $9,
     completed_at = $10,
-    latency_ms = $11
+    latency_ms = $11,
+    input_tokens = $12,
+    output_tokens = $13
 WHERE id = $1;
 """
 
@@ -164,6 +171,11 @@ def build_triage_graph(deps: AgentDependencies) -> Any:
     def route_after_diagnose(state: TriageState) -> str:
         if state.get("final_status") == "timed_out":
             return END
+        total_tokens = int(state.get("input_tokens", 0) or 0) + int(
+            state.get("output_tokens", 0) or 0
+        )
+        if state.get("budget_exceeded") or total_tokens >= deps.settings.max_tokens_per_run:
+            return "escalate_fallback"
         if state.get("diagnosis_complete") or state.get("tool_calls_count", 0) >= max_calls:
             return "generate_rca"
         return "diagnose_with_mcp"
@@ -199,6 +211,7 @@ def build_triage_graph(deps: AgentDependencies) -> Any:
         {
             "diagnose_with_mcp": "diagnose_with_mcp",
             "generate_rca": "generate_rca",
+            "escalate_fallback": "escalate_fallback",
             END: END,
         },
     )
@@ -289,6 +302,10 @@ def _build_initial_state(
         "fallback_reason": None,
         "timeline_events": [],
         "error_detail": None,
+        "trace_id": None,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "budget_exceeded": False,
     }
 
 
@@ -365,6 +382,54 @@ async def prepare_triage_stream(
     return await _claim_incident_transaction(incident_id, pool, allow_replay=True)
 
 
+def extract_trace_id_from_timeline(timeline_events: list[Any]) -> str | None:
+    """Extract persisted W3C 32-char hex trace_id from timeline_events metadata."""
+    for entry in timeline_events:
+        if not isinstance(entry, dict):
+            continue
+        meta = entry.get("metadata")
+        if isinstance(meta, dict):
+            raw = meta.get("trace_id")
+            if isinstance(raw, str) and len(raw) == 32:
+                return raw
+    return None
+
+
+def _attach_trace_id_to_timeline(
+    timeline_events: list[Any],
+    trace_id: str | None,
+) -> list[Any]:
+    """Attach trace_id to timeline metadata without altering schema columns."""
+    if not trace_id or not timeline_events:
+        return timeline_events
+    updated = list(timeline_events)
+    first = updated[0]
+    if isinstance(first, dict):
+        first_copy = dict(first)
+        meta = dict(first_copy.get("metadata") or {})
+        meta["trace_id"] = trace_id
+        first_copy["metadata"] = meta
+        updated[0] = first_copy
+    return updated
+
+
+async def _record_daily_tokens_safe(
+    redis_client: RedisQueueClient | None,
+    daily_budget: int,
+    total_tokens: int,
+) -> None:
+    """Best-effort daily token ledger update in Redis when DAILY_TOKEN_BUDGET > 0."""
+    if redis_client is None or daily_budget <= 0 or total_tokens <= 0:
+        return
+    record_fn = getattr(redis_client, "record_daily_tokens", None)
+    if not callable(record_fn):
+        return
+    try:
+        await record_fn(tokens=total_tokens, budget=daily_budget)
+    except Exception:
+        logger.warning("Failed to record daily tokens into Redis (continuing safely)")
+
+
 async def _persist_triage_outcome(
     *,
     pool: asyncpg.Pool,
@@ -380,6 +445,8 @@ async def _persist_triage_outcome(
     fallback_reason: str | None,
     completed_at: datetime,
     latency_ms: int,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
 ) -> None:
     """Persist final triage_runs outcome and release incident 'triaging' lock."""
     next_incident_status = _derive_incident_status(final_status)
@@ -397,6 +464,8 @@ async def _persist_triage_outcome(
             fallback_reason,
             completed_at,
             latency_ms,
+            max(0, int(input_tokens)),
+            max(0, int(output_tokens)),
         )
         await conn.execute(
             FINALIZE_INCIDENT_STATUS_SQL,
@@ -550,12 +619,20 @@ def _events_from_node_update(
     return []
 
 
-def _replay_sse_events(prep: StreamPreparation) -> list[dict[str, Any]]:
+def _replay_sse_events(
+    prep: StreamPreparation,
+    *,
+    model_name: str | None = None,
+) -> list[dict[str, Any]]:
     """Build deterministic SSE events from a previously completed or escalated triage_run."""
     run = prep.replay_run or {}
     timeline = _decode_json_list(run.get("timeline_events"))
     evidence = _decode_json_list(run.get("evidence_summary"))
     actions = [str(item) for item in _decode_json_list(run.get("recommended_actions"))]
+    trace_id = extract_trace_id_from_timeline(timeline)
+    in_tokens = max(0, int(run.get("input_tokens") or 0))
+    out_tokens = max(0, int(run.get("output_tokens") or 0))
+    estimated_cost = estimate_run_cost_usd(model_name, in_tokens, out_tokens)
 
     events: list[dict[str, Any]] = []
     for entry in timeline:
@@ -645,6 +722,10 @@ def _replay_sse_events(prep: StreamPreparation) -> list[dict[str, Any]]:
                 "recommended_actions": actions,
                 "fallback_reason": run.get("fallback_reason"),
                 "latency_ms": run.get("latency_ms"),
+                "input_tokens": in_tokens,
+                "output_tokens": out_tokens,
+                "estimated_cost_usd": estimated_cost,
+                "trace_id": trace_id,
                 "replayed": True,
             },
         }
@@ -658,10 +739,13 @@ async def stream_incident_triage(
     deps: AgentDependencies,
     *,
     keepalive_seconds: float = 15.0,
+    redis_client: RedisQueueClient | None = None,
+    model_name: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield live LangGraph SSE events or replay persisted events without holding DB locks."""
     if prep.mode == "replay":
-        for event in _replay_sse_events(prep):
+        resolved_model = model_name or (deps.settings.llm_model if deps is not None else None)
+        for event in _replay_sse_events(prep, model_name=resolved_model):
             yield event
         return
 
@@ -684,22 +768,27 @@ async def stream_incident_triage(
     async def _produce() -> None:
         nonlocal final_status
         try:
-            async for update in compiled_graph.astream(
-                initial_state,
-                config={"recursion_limit": 12},
-                stream_mode="updates",
-            ):
-                for node_name, delta in update.items():
-                    if isinstance(delta, dict):
-                        final_state.update(delta)
-                        for sse_event in _events_from_node_update(node_name, delta, final_state):
-                            await queue.put(sse_event)
-            candidate_status = final_state.get("final_status", "failed")
-            final_status = (
-                candidate_status
-                if candidate_status in ("completed", "escalated", "timed_out")
-                else "failed"
-            )
+            with start_invoke_agent_span(str(prep.incident_id)) as (_agent_span, span_trace_id):
+                final_state["trace_id"] = span_trace_id
+                run_state: TriageState = {**initial_state, "trace_id": span_trace_id}
+                async for update in compiled_graph.astream(
+                    run_state,
+                    config={"recursion_limit": 12},
+                    stream_mode="updates",
+                ):
+                    for node_name, delta in update.items():
+                        if isinstance(delta, dict):
+                            final_state.update(delta)
+                            for sse_event in _events_from_node_update(
+                                node_name, delta, final_state
+                            ):
+                                await queue.put(sse_event)
+                candidate_status = final_state.get("final_status", "failed")
+                final_status = (
+                    candidate_status
+                    if candidate_status in ("completed", "escalated", "timed_out")
+                    else "failed"
+                )
         except Exception:
             logger.exception("Live SSE stream failed for triage_run=%s", triage_run_id)
             final_status = "failed"
@@ -780,8 +869,19 @@ async def stream_incident_triage(
             rca.get("recommended_actions", []) if final_status == "completed" else []
         )
         retrieval_confidence = float(final_state.get("retrieval_confidence", 0.0))
-        timeline_events = final_state.get("timeline_events", [])
+        trace_id = final_state.get("trace_id")
+        timeline_events = _attach_trace_id_to_timeline(
+            final_state.get("timeline_events", []),
+            trace_id,
+        )
         fallback_reason = final_state.get("fallback_reason")
+        in_tokens = max(0, int(final_state.get("input_tokens", 0) or 0))
+        out_tokens = max(0, int(final_state.get("output_tokens", 0) or 0))
+        estimated_cost = estimate_run_cost_usd(
+            model_name or deps.settings.llm_model,
+            in_tokens,
+            out_tokens,
+        )
 
         await _persist_triage_outcome(
             pool=pool,
@@ -797,8 +897,15 @@ async def stream_incident_triage(
             fallback_reason=fallback_reason,
             completed_at=completed_at,
             latency_ms=latency_ms,
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
         )
         persisted = True
+        await _record_daily_tokens_safe(
+            redis_client,
+            deps.settings.daily_token_budget,
+            in_tokens + out_tokens,
+        )
 
         yield {
             "event": "done",
@@ -813,6 +920,10 @@ async def stream_incident_triage(
                 "recommended_actions": recommended_actions,
                 "fallback_reason": fallback_reason,
                 "latency_ms": latency_ms,
+                "input_tokens": in_tokens,
+                "output_tokens": out_tokens,
+                "estimated_cost_usd": estimated_cost,
+                "trace_id": trace_id,
                 "replayed": False,
             },
         }
@@ -824,16 +935,21 @@ async def stream_incident_triage(
         if not persisted:
             completed_at = datetime.now(UTC)
             latency_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
-            cancelled_timeline = [
-                *final_state.get("timeline_events", []),
-                {
-                    "step": "triage_runner",
-                    "status": "failed",
-                    "timestamp": completed_at.isoformat(),
-                    "detail": "Triage SSE stream disconnected before completion",
-                    "metadata": {"triage_run_id": str(triage_run_id)},
-                },
-            ]
+            in_tokens = max(0, int(final_state.get("input_tokens", 0) or 0))
+            out_tokens = max(0, int(final_state.get("output_tokens", 0) or 0))
+            cancelled_timeline = _attach_trace_id_to_timeline(
+                [
+                    *final_state.get("timeline_events", []),
+                    {
+                        "step": "triage_runner",
+                        "status": "failed",
+                        "timestamp": completed_at.isoformat(),
+                        "detail": "Triage SSE stream disconnected before completion",
+                        "metadata": {"triage_run_id": str(triage_run_id)},
+                    },
+                ],
+                final_state.get("trace_id"),
+            )
             try:
                 await asyncio.shield(
                     _persist_triage_outcome(
@@ -853,6 +969,8 @@ async def stream_incident_triage(
                         fallback_reason=None,
                         completed_at=completed_at,
                         latency_ms=latency_ms,
+                        input_tokens=in_tokens,
+                        output_tokens=out_tokens,
                     )
                 )
             except Exception:
@@ -862,10 +980,37 @@ async def stream_incident_triage(
                 )
 
 
+async def run_triage_graph(
+    deps: AgentDependencies,
+    initial_state: TriageState,
+) -> dict[str, Any]:
+    """Execute compiled LangGraph workflow under an OpenTelemetry `invoke_agent` span."""
+    compiled_graph = build_triage_graph(deps)
+    max_calls = min(3, max(1, deps.settings.agent_max_tool_calls))
+    node_timeout = max(1, deps.settings.agent_node_timeout_seconds)
+    workflow_timeout = float(node_timeout * (max_calls + 3) + 5)
+
+    with start_invoke_agent_span(str(initial_state["incident_id"])) as (_span, span_trace_id):
+        seeded_state: TriageState = {
+            **initial_state,
+            "trace_id": span_trace_id or initial_state.get("trace_id"),
+        }
+        result_state = await asyncio.wait_for(
+            compiled_graph.ainvoke(seeded_state, config={"recursion_limit": 12}),
+            timeout=workflow_timeout,
+        )
+        merged = dict(result_state)
+        if not merged.get("trace_id") and span_trace_id:
+            merged["trace_id"] = span_trace_id
+        return merged
+
+
 async def run_incident_triage(
     incident_id: UUID,
     pool: asyncpg.Pool,
     deps: AgentDependencies,
+    *,
+    redis_client: RedisQueueClient | None = None,
 ) -> dict[str, Any]:
     """Execute bounded LangGraph triage for an incident and persist results to PostgreSQL."""
     prep = await _claim_incident_transaction(incident_id, pool, allow_replay=False)
@@ -880,7 +1025,6 @@ async def run_incident_triage(
     run_created_at = prep.run_created_at
     started_ns = time.perf_counter_ns()
 
-    compiled_graph = build_triage_graph(deps)
     max_calls = min(3, max(1, deps.settings.agent_max_tool_calls))
     node_timeout = max(1, deps.settings.agent_node_timeout_seconds)
     workflow_timeout = float(node_timeout * (max_calls + 3) + 5)
@@ -889,10 +1033,7 @@ async def run_incident_triage(
     final_state: dict[str, Any] = dict(initial_state)
 
     try:
-        result_state = await asyncio.wait_for(
-            compiled_graph.ainvoke(initial_state, config={"recursion_limit": 12}),
-            timeout=workflow_timeout,
-        )
+        result_state = await run_triage_graph(deps, initial_state)
         final_state = dict(result_state)
         candidate_status = final_state.get("final_status", "failed")
         final_status = (
@@ -915,16 +1056,21 @@ async def run_incident_triage(
     except asyncio.CancelledError:
         completed_at = datetime.now(UTC)
         latency_ms = max(0, (time.perf_counter_ns() - started_ns) // 1_000_000)
-        cancelled_timeline = [
-            *final_state.get("timeline_events", []),
-            {
-                "step": "triage_runner",
-                "status": "failed",
-                "timestamp": completed_at.isoformat(),
-                "detail": "Triage workflow cancelled before completion",
-                "metadata": {"triage_run_id": str(triage_run_id)},
-            },
-        ]
+        in_tokens = max(0, int(final_state.get("input_tokens", 0) or 0))
+        out_tokens = max(0, int(final_state.get("output_tokens", 0) or 0))
+        cancelled_timeline = _attach_trace_id_to_timeline(
+            [
+                *final_state.get("timeline_events", []),
+                {
+                    "step": "triage_runner",
+                    "status": "failed",
+                    "timestamp": completed_at.isoformat(),
+                    "detail": "Triage workflow cancelled before completion",
+                    "metadata": {"triage_run_id": str(triage_run_id)},
+                },
+            ],
+            final_state.get("trace_id"),
+        )
         try:
             await asyncio.shield(
                 _persist_triage_outcome(
@@ -944,6 +1090,8 @@ async def run_incident_triage(
                     fallback_reason=None,
                     completed_at=completed_at,
                     latency_ms=latency_ms,
+                    input_tokens=in_tokens,
+                    output_tokens=out_tokens,
                 )
             )
         except Exception:
@@ -974,8 +1122,15 @@ async def run_incident_triage(
         rca.get("recommended_actions", []) if final_status == "completed" else []
     )
     retrieval_confidence = float(final_state.get("retrieval_confidence", 0.0))
-    timeline_events = final_state.get("timeline_events", [])
+    trace_id = final_state.get("trace_id")
+    timeline_events = _attach_trace_id_to_timeline(
+        final_state.get("timeline_events", []),
+        trace_id,
+    )
     fallback_reason = final_state.get("fallback_reason")
+    in_tokens = max(0, int(final_state.get("input_tokens", 0) or 0))
+    out_tokens = max(0, int(final_state.get("output_tokens", 0) or 0))
+    estimated_cost = estimate_run_cost_usd(deps.settings.llm_model, in_tokens, out_tokens)
 
     await _persist_triage_outcome(
         pool=pool,
@@ -991,6 +1146,13 @@ async def run_incident_triage(
         fallback_reason=fallback_reason,
         completed_at=completed_at,
         latency_ms=latency_ms,
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+    )
+    await _record_daily_tokens_safe(
+        redis_client,
+        deps.settings.daily_token_budget,
+        in_tokens + out_tokens,
     )
 
     return {
@@ -1008,5 +1170,9 @@ async def run_incident_triage(
         "started_at": started_at,
         "completed_at": completed_at,
         "latency_ms": latency_ms,
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+        "estimated_cost_usd": estimated_cost,
+        "trace_id": trace_id,
         "created_at": run_created_at,
     }

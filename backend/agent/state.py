@@ -164,3 +164,7 @@ class TriageState(TypedDict):
     fallback_reason: str | None
     timeline_events: list[dict[str, Any]]
     error_detail: str | None
+    trace_id: str | None
+    input_tokens: int
+    output_tokens: int
+    budget_exceeded: bool

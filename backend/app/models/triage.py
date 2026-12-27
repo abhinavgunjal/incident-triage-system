@@ -80,6 +80,8 @@ class TriageRunResponse(BaseModel):
     verdict_at: datetime | None = None
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    estimated_cost_usd: float | None = Field(default=None, ge=0.0)
+    trace_id: str | None = None
     created_at: datetime
 
 
@@ -191,3 +193,36 @@ class TriageVerdictResponse(BaseModel):
     human_verdict: HumanVerdict
     verdict_note: str | None = None
     verdict_at: datetime
+
+
+class ServiceAccuracyMetric(BaseModel):
+    """Closed-loop human confirmation accuracy broken down by service."""
+
+    service: str
+    runs: int = Field(ge=0)
+    confirmed: int = Field(ge=0)
+    overridden: int = Field(ge=0)
+    accuracy_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+
+
+class MetricsOverviewResponse(BaseModel):
+    """Bounded operational, closed-loop verdict accuracy, and token cost overview."""
+
+    total_incidents: int = Field(ge=0)
+    total_runs: int = Field(ge=0)
+    completed_runs: int = Field(ge=0)
+    escalated_runs: int = Field(ge=0)
+    timed_out_runs: int = Field(ge=0)
+    median_latency_ms: float | None = Field(default=None, ge=0.0)
+    p95_latency_ms: float | None = Field(default=None, ge=0.0)
+    avg_mcp_tool_calls: float = Field(ge=0.0)
+    verdicts_total: int = Field(ge=0)
+    verdicts_confirmed: int = Field(ge=0)
+    verdicts_overridden: int = Field(ge=0)
+    confirmed_accuracy_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    total_input_tokens: int = Field(ge=0)
+    total_output_tokens: int = Field(ge=0)
+    avg_tokens_per_run: float = Field(ge=0.0)
+    estimated_total_cost_usd: float = Field(ge=0.0)
+    estimated_avg_cost_usd: float = Field(ge=0.0)
+    by_service: list[ServiceAccuracyMetric] = Field(default_factory=list)

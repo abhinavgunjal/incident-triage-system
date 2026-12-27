@@ -6,6 +6,7 @@ import type {
   IncidentListResponse,
   IncidentStatusUpdateResponse,
   LifecycleTargetStatus,
+  MetricsOverviewResponse,
   ScenarioId,
   SimulateScenarioResponse,
   TriageVerdictResponse,
@@ -154,6 +155,21 @@ export async function submitIncidentVerdict(
     throw new Error(await readErrorDetail(response));
   }
   return (await response.json()) as TriageVerdictResponse;
+}
+
+export async function fetchMetricsOverview(
+  signal?: AbortSignal,
+): Promise<MetricsOverviewResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/v1/metrics/overview`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(await readErrorDetail(response));
+  }
+  return (await response.json()) as MetricsOverviewResponse;
 }
 
 export async function fetchHealthStatus(

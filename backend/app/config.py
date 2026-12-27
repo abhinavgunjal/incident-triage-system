@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     webhook_secret: SecretStr = Field(default=SecretStr(""))
     rate_limit_per_minute: int = Field(default=20, ge=1, le=10000)
 
+    # Observability, Token Cost & Budget Guardrails
+    max_tokens_per_run: int = Field(default=25000, ge=500, le=500000)
+    daily_token_budget: int = Field(default=0, ge=0, le=100_000_000)
+    otel_exporter_otlp_endpoint: str | None = Field(default=None)
+
     @model_validator(mode="after")
     def _validate_invariants(self) -> Settings:
         if self.db_pool_min_size > self.db_pool_max_size:

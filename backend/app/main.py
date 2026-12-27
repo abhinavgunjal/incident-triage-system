@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from google import genai
 
 from backend.app.api.ingest import router as ingest_router
+from backend.app.api.metrics import router as metrics_router
 from backend.app.api.simulate import router as simulate_router
 from backend.app.api.stream import router as stream_router
 from backend.app.api.triage import router as triage_router
@@ -21,6 +22,7 @@ from backend.app.api.webhooks import router as webhooks_router
 from backend.app.config import Settings, get_settings
 from backend.app.middleware.security import SecurityHeadersMiddleware, WriteRateLimitMiddleware
 from backend.app.models.incident import HealthResponse
+from backend.app.observability.tracing import configure_tracing
 from backend.app.services.embeddings import build_gemini_http_options
 from backend.app.services.redis_client import RedisQueueClient
 from backend.db.pool import check_db_health, close_db_pool, create_db_pool
@@ -82,6 +84,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Construct and configure the FastAPI application."""
+    configure_tracing()
     resolved_settings = settings or get_settings()
     app = FastAPI(
         title="Incident and Log Triage System",
@@ -149,6 +152,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     app.include_router(ingest_router, prefix="/api/v1")
+    app.include_router(metrics_router, prefix="/api/v1")
     app.include_router(simulate_router, prefix="/api/v1")
     app.include_router(stream_router, prefix="/api/v1")
     app.include_router(triage_router, prefix="/api/v1")

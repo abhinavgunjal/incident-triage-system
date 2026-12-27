@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -136,6 +137,46 @@ class RedisQueueClient:
             await self._client.expire(key, window_seconds + 1)
         retry_after = max(1, window_seconds - int(time.time() % window_seconds))
         return count <= limit, retry_after
+
+    def daily_token_key(self) -> str:
+        """Return the Redis key used for UTC daily token usage tracking."""
+        day_str = datetime.now(UTC).date().isoformat()
+        return f"{self._key_prefix}:tokens:daily:{day_str}"
+
+    async def check_daily_token_budget(self, *, budget: int) -> tuple[bool, int]:
+        """Check whether daily token consumption stays below configured DAILY_TOKEN_BUDGET."""
+        if budget <= 0:
+            return True, 0
+        key = self.daily_token_key()
+        try:
+            raw_val = await self._client.get(key)
+            used = int(raw_val) if raw_val is not None else 0
+        except Exception as exc:
+            logger.warning(
+                "Redis daily token budget check failed open (%s)",
+                type(exc).__name__,
+            )
+            return True, 0
+
+        now = datetime.now(UTC)
+        seconds_left = max(
+            1,
+            86400 - (now.hour * 3600 + now.minute * 60 + now.second),
+        )
+        return used < budget, seconds_left
+
+    async def record_daily_tokens(self, *, tokens: int, budget: int) -> int | None:
+        """Increment daily UTC token counter by `tokens` with 86400s TTL (fail-open)."""
+        if budget <= 0 or tokens <= 0:
+            return None
+        key = self.daily_token_key()
+        try:
+            new_total = int(await self._client.incrby(key, int(tokens)))
+            await self._client.expire(key, 86400)
+            return new_total
+        except Exception as exc:
+            logger.warning("Redis daily token increment failed open (%s)", type(exc).__name__)
+            return None
 
     async def ping(self) -> bool:
         """Return True if Redis responds to PING, False on connection error."""

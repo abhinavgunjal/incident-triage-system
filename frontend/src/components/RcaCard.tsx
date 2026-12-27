@@ -163,6 +163,7 @@ export function RcaCard({
 }: RcaCardProps) {
   const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
   const [isUpdatingLifecycle, setIsUpdatingLifecycle] = useState(false);
+  const [copiedTraceId, setCopiedTraceId] = useState<string | null>(null);
 
   if (!rca) {
     return (
@@ -478,14 +479,53 @@ export function RcaCard({
         />
       ) : null}
 
-      <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-3 font-mono text-[11px] text-slate-400">
-        <span>
-          Retrieval confidence: {formatConfidencePct(rca.retrievalConfidence)}
-        </span>
-        <span>
-          MCP calls: {Math.min(3, rca.toolCallsCount)} / 3 · Latency:{" "}
-          {formatLatencyMs(rca.latencyMs)}
-        </span>
+      <div className="mt-auto flex flex-col gap-2 border-t border-slate-800 pt-3 font-mono text-[11px] text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Retrieval confidence: {formatConfidencePct(rca.retrievalConfidence)}
+          </span>
+          <span>
+            MCP calls: {Math.min(3, rca.toolCallsCount)} / 3 · Latency:{" "}
+            {formatLatencyMs(rca.latencyMs)}
+          </span>
+        </div>
+
+        {(rca.inputTokens !== null ||
+          rca.outputTokens !== null ||
+          rca.estimatedCostUsd !== null ||
+          rca.traceId) ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/60 pt-2 text-[10px]">
+            <span>
+              Tokens: {(rca.inputTokens ?? 0).toLocaleString()} in /{" "}
+              {(rca.outputTokens ?? 0).toLocaleString()} out
+              {rca.estimatedCostUsd !== null
+                ? ` · Est. $${rca.estimatedCostUsd.toFixed(6)}`
+                : ""}
+            </span>
+            {rca.traceId ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    rca.traceId &&
+                    typeof navigator !== "undefined" &&
+                    navigator.clipboard
+                  ) {
+                    void navigator.clipboard.writeText(rca.traceId);
+                    setCopiedTraceId(rca.traceId);
+                    setTimeout(() => setCopiedTraceId(null), 1500);
+                  }
+                }}
+                title={`Copy W3C trace_id: ${rca.traceId}`}
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-indigo-300 transition hover:border-indigo-500/60 hover:text-indigo-200"
+              >
+                {copiedTraceId === rca.traceId
+                  ? "Copied trace_id"
+                  : `trace ${rca.traceId.slice(0, 12)}…`}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </section>
   );

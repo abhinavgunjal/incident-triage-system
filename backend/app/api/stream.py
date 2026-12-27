@@ -178,13 +178,27 @@ async def stream_incident(
     if prep.mode == "live":
         deps = await _resolve_live_deps(request, pool)
 
+    settings_obj = getattr(request.app.state, "settings", None)
+    model_name = getattr(settings_obj, "llm_model", None)
+
     async def event_generator() -> AsyncIterator[str]:
         if prep.mode == "replay":
             assert prep.replay_run is not None  # noqa: S101
-            stream = stream_incident_triage(prep, pool=pool, deps=deps)  # type: ignore[arg-type]
+            stream = stream_incident_triage(
+                prep,
+                pool=pool,
+                deps=deps,  # type: ignore[arg-type]
+                model_name=model_name,
+            )
         else:
             assert deps is not None  # noqa: S101
-            stream = stream_incident_triage(prep, pool=pool, deps=deps)
+            stream = stream_incident_triage(
+                prep,
+                pool=pool,
+                deps=deps,
+                redis_client=redis_client,
+                model_name=model_name,
+            )
 
         seq = 0
         skip_ordinal = 0

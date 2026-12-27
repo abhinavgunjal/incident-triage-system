@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 from typing import Any
@@ -20,6 +21,15 @@ from backend.mcp_server.fixtures import (
 
 _SAFE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,64}$")
 MAX_MCP_RESPONSE_BYTES = 65536
+_MCP_TRACEPARENT_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mcp_traceparent",
+    default=None,
+)
+
+
+def get_current_mcp_traceparent() -> str | None:
+    """Return active W3C traceparent injected into in-process MCP tool context."""
+    return _MCP_TRACEPARENT_VAR.get()
 
 ALLOWED_MCP_TOOLS: frozenset[str] = frozenset(
     {
@@ -179,6 +189,8 @@ async def invoke_mcp_tool(
     server: MCPServer,
     tool_name: str,
     arguments: dict[str, Any],
+    *,
+    traceparent: str | None = None,
 ) -> dict[str, Any]:
     """Validate tool name and arguments strictly, then invoke MCP tool in-process."""
     if tool_name not in ALLOWED_MCP_TOOLS:
@@ -187,7 +199,11 @@ async def invoke_mcp_tool(
 
     input_model = TOOL_INPUT_MODELS[tool_name]
     validated = input_model.model_validate(arguments)
-    result = await server.call_tool(tool_name, validated.model_dump())
+    token = _MCP_TRACEPARENT_VAR.set(traceparent)
+    try:
+        result = await server.call_tool(tool_name, validated.model_dump())
+    finally:
+        _MCP_TRACEPARENT_VAR.reset(token)
 
     if not isinstance(result, CallToolResult):
         msg = f"Unexpected MCP tool result type for {tool_name}."
