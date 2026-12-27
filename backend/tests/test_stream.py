@@ -33,10 +33,10 @@ def _parse_sse_frames(raw_body: str) -> list[dict[str, object]]:
             continue
         event_name = ""
         data_line = ""
-        event_id = None
+        event_id: str | None = None
         for line in block.splitlines():
             if line.startswith("id: "):
-                event_id = int(line[4:].strip())
+                event_id = line[4:].strip()
             elif line.startswith("event: "):
                 event_name = line[7:].strip()
             elif line.startswith("data: "):
@@ -369,3 +369,218 @@ async def test_stream_disconnect_cleans_up_db_lock_and_emits_keepalives() -> Non
     # Finalize SQL ran in finally cleanup so incident is released back to 'open'
     finalize_status_args = conn.execute.await_args_list[-1].args
     assert finalize_status_args[2] == "open"
+
+
+@pytest.mark.unit
+async def test_redis_streams_emission_last_event_id_validation_and_partial_resume() -> None:
+    from backend.app.api.stream import format_sse_frame, validate_stream_event_id
+    from backend.app.services.redis_client import RedisQueueClient, get_redis_client
+
+    # Regex validation allows strict <ms>-<seq> only
+    assert validate_stream_event_id("1735300001000-0") == "1735300001000-0"
+    assert validate_stream_event_id("  42-7  ") == "42-7"
+    assert validate_stream_event_id("invalid-id") is None
+    assert validate_stream_event_id("123;DROP") is None
+    assert validate_stream_event_id("") is None
+
+    # `: ping` keepalive formatting
+    assert format_sse_frame(event="keepalive", data={}) == ": ping\n\n"
+
+    incident_id = uuid4()
+    run_id = uuid4()
+    pool, _ = _mock_pool_for_live_stream(incident_id, run_id)
+
+    # Real RedisQueueClient unit test with mocked async Redis client storing XADD entries
+    stored_entries: list[tuple[str, dict[str, str]]] = []
+    seq_counter = 0
+
+    async def fake_xadd(
+        _key: str,
+        fields: dict[str, str],
+        *,
+        maxlen: int = 200,  # noqa: ARG001
+        approximate: bool = True,  # noqa: ARG001
+    ) -> str:
+        nonlocal seq_counter
+        seq_counter += 1
+        entry_id = f"173530000000{seq_counter}-0"
+        stored_entries.append((entry_id, dict(fields)))
+        return entry_id
+
+    async def fake_xrange(
+        _key: str,
+        *,
+        min: str = "-",
+        max: str = "+",  # noqa: A002, ARG001
+        count: int = 100,
+    ) -> list[tuple[str, dict[str, str]]]:
+        if min == "-":
+            return stored_entries[:count]
+        target = min.lstrip("(")
+        after = False
+        result: list[tuple[str, dict[str, str]]] = []
+        for entry_id, fields in stored_entries:
+            if after:
+                result.append((entry_id, fields))
+            elif entry_id == target:
+                after = True
+        return result[:count]
+
+    mock_redis_raw = MagicMock()
+    mock_redis_raw.xadd = AsyncMock(side_effect=fake_xadd)
+    mock_redis_raw.expire = AsyncMock(return_value=True)
+    mock_redis_raw.xrange = AsyncMock(side_effect=fake_xrange)
+    redis_client = RedisQueueClient(client=mock_redis_raw, key_prefix="triage")
+
+    mock_retriever = MagicMock(spec=HybridRetriever)
+    mock_retriever.search = AsyncMock(
+        return_value=[
+            RetrievedChunk(
+                id=uuid4(),
+                source_path="runbooks/01_db_pool_exhaustion.md",
+                title="Runbook: PostgreSQL Connection Pool Exhaustion",
+                section="Root Cause",
+                chunk_index=1,
+                service_tags=["checkout-api"],
+                content="Lock:tuple contention exhausts fixed pool_size=20.",
+                metadata={},
+                rrf_score=2.0 / 61.0,
+                vec_rank=1,
+                fts_rank=1,
+                cosine_similarity=0.90,
+                fts_score=0.60,
+            )
+        ]
+    )
+    mock_generate = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                parsed=MCPToolChoice(
+                    action="call_tool",
+                    tool_name="check_service_metrics",
+                    service="checkout-api",
+                    rationale="Verify pool saturation",
+                )
+            ),
+            SimpleNamespace(
+                parsed=MCPToolChoice(action="finish", rationale="Pool saturation confirmed")
+            ),
+            SimpleNamespace(
+                parsed=RCAReport(
+                    root_cause="PostgreSQL connection pool exhaustion.",
+                    confidence=0.92,
+                    is_sufficient_evidence=True,
+                    evidence_summary=[
+                        EvidenceCitation(
+                            source_type="runbook",
+                            source_ref="Runbook: PostgreSQL Connection Pool Exhaustion",
+                            excerpt="Lock:tuple contention exhausts fixed pool_size=20.",
+                        )
+                    ],
+                    recommended_actions=["Inspect blocking_pid=41892."],
+                )
+            ),
+        ]
+    )
+    deps = AgentDependencies(
+        settings=Settings(_env_file=None),
+        retriever=mock_retriever,
+        mcp_server=mcp_server,
+        gemini_client=SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=mock_generate))
+        ),
+    )
+
+    app = create_app(Settings(_env_file=None))
+    app.dependency_overrides[get_db_pool] = lambda: pool
+    app.dependency_overrides[get_redis_client] = lambda: redis_client
+    app.dependency_overrides[get_agent_dependencies] = lambda: deps
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            live_resp = await client.get(f"/api/v1/incidents/{incident_id}/stream")
+            assert live_resp.status_code == 200
+            live_frames = _parse_sse_frames(live_resp.text)
+            assert [f["event"] for f in live_frames] == [
+                "classified",
+                "runbooks_retrieved",
+                "mcp_tool_called",
+                "rca_generated",
+                "done",
+            ]
+            assert live_frames[0]["id"] == "1735300000001-0"
+            assert live_frames[1]["id"] == "1735300000002-0"
+            # Verify XADD + EXPIRE(3600) populated Redis Stream
+            assert len(stored_entries) == 5
+            mock_redis_raw.expire.assert_awaited_with(f"triage:stream:{incident_id}", 3600)
+
+            # Reconnect after runbooks_retrieved (id=1735300000002-0): only 3 missed events emitted
+            resume_resp = await client.get(
+                f"/api/v1/incidents/{incident_id}/stream",
+                headers={"Last-Event-ID": "1735300000002-0"},
+            )
+            assert resume_resp.status_code == 200
+            resumed_frames = _parse_sse_frames(resume_resp.text)
+            assert [f["event"] for f in resumed_frames] == [
+                "mcp_tool_called",
+                "rca_generated",
+                "done",
+            ]
+            assert resumed_frames[0]["id"] == "1735300000003-0"
+            # LLM was NEVER re-invoked on Redis Streams resume
+            assert mock_generate.await_count == 3
+
+            # Expired/absent Redis stream falls back to Postgres triage_runs replay
+            stored_entries.clear()
+            now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=UTC)
+            conn = pool.acquire.return_value.__aenter__.return_value
+            conn.fetchrow = AsyncMock(
+                side_effect=[
+                    {
+                        "id": incident_id,
+                        "fingerprint": "a" * 64,
+                        "title": "[checkout-api] PoolTimeoutError",
+                        "service": "checkout-api",
+                        "environment": "production",
+                        "severity": "sev1",
+                        "status": "open",
+                    },
+                    {
+                        "id": run_id,
+                        "incident_id": incident_id,
+                        "fingerprint": "a" * 64,
+                        "status": "completed",
+                        "tool_calls_count": 1,
+                        "retrieval_confidence": 0.90,
+                        "root_cause": "DB pool exhaustion",
+                        "evidence_summary": json.dumps([]),
+                        "recommended_actions": json.dumps(["Kill blocking pid"]),
+                        "timeline_events": json.dumps(
+                            [
+                                {
+                                    "step": "classify_incident",
+                                    "status": "completed",
+                                    "timestamp": now.isoformat(),
+                                    "detail": "Classified",
+                                    "metadata": {},
+                                }
+                            ]
+                        ),
+                        "fallback_reason": None,
+                        "started_at": now,
+                        "completed_at": now,
+                        "latency_ms": 200,
+                        "created_at": now,
+                    },
+                ]
+            )
+            pg_fallback_resp = await client.get(
+                f"/api/v1/incidents/{incident_id}/stream?last_event_id=1735300000002-0"
+            )
+            assert pg_fallback_resp.status_code == 200
+            pg_frames = _parse_sse_frames(pg_fallback_resp.text)
+            assert [f["event"] for f in pg_frames] == ["classified", "done"]
+            assert pg_frames[-1]["data"]["replayed"] is True  # type: ignore[index]
+    finally:
+        app.dependency_overrides.clear()

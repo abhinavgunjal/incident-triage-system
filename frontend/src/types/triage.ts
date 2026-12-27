@@ -14,7 +14,16 @@ export interface ScenarioDefinition {
 }
 
 export type IncidentSeverity = "sev1" | "sev2" | "sev3" | "sev4";
-export type IncidentStatus = "open" | "triaging" | "resolved" | "escalated";
+export type IncidentStatus =
+  | "open"
+  | "triaging"
+  | "acknowledged"
+  | "resolved"
+  | "escalated";
+
+export type LifecycleTargetStatus = "acknowledged" | "resolved" | "open";
+export type HumanVerdict = "confirmed" | "overridden";
+
 export type TriageRunStatus =
   | "queued"
   | "running"
@@ -35,6 +44,25 @@ export interface EvidenceCitation {
   source_type: "runbook" | "mcp_tool" | "log_event";
   source_ref: string;
   excerpt: string;
+}
+
+export interface RetrievedRunbookChunk {
+  title: string;
+  section: string | null;
+  source_path: string;
+  content: string;
+  cosine_similarity: number | null;
+  fts_rank: number | null;
+  rrf_score: number;
+}
+
+export interface McpToolTrace {
+  callIndex: number | null;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  output: Record<string, unknown>;
+  status: string;
+  latencyMs: number | null;
 }
 
 export interface PersistedTimelineEvent {
@@ -60,6 +88,11 @@ export interface TriageRunResponse {
   started_at: string;
   completed_at: string | null;
   latency_ms: number | null;
+  human_verdict: HumanVerdict | null;
+  verdict_note: string | null;
+  verdict_at: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
   created_at: string;
 }
 
@@ -74,12 +107,22 @@ export interface IncidentListItem {
   event_count: number;
   first_seen_at: string;
   last_seen_at: string;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
   created_at: string;
   latest_triage_status: TriageRunStatus | null;
   latest_root_cause: string | null;
   latest_fallback_reason: string | null;
   latest_tool_calls_count: number | null;
   latest_retrieval_confidence: number | null;
+  human_verdict: HumanVerdict | null;
+}
+
+export interface IncidentListFilters {
+  limit?: number;
+  status?: IncidentStatus | "";
+  severity?: IncidentSeverity | "";
+  service?: string;
 }
 
 export interface IncidentListResponse {
@@ -90,6 +133,7 @@ export interface IncidentListResponse {
 export interface IncidentDetailResponse {
   id: string;
   fingerprint: string;
+  external_fingerprint: string | null;
   title: string;
   service: string;
   environment: string;
@@ -97,11 +141,29 @@ export interface IncidentDetailResponse {
   status: IncidentStatus;
   first_seen_at: string;
   last_seen_at: string;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
   event_count: number;
   created_at: string;
   updated_at: string;
   latest_triage_run: TriageRunResponse | null;
   timeline_events: PersistedTimelineEvent[];
+}
+
+export interface IncidentStatusUpdateResponse {
+  id: string;
+  status: IncidentStatus;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+  updated_at: string;
+}
+
+export interface TriageVerdictResponse {
+  triage_run_id: string;
+  incident_id: string;
+  human_verdict: HumanVerdict;
+  verdict_note: string | null;
+  verdict_at: string;
 }
 
 export interface SimulateScenarioResponse {
@@ -129,6 +191,7 @@ export type StreamEventName =
 
 export interface LiveTimelineItem {
   id: string;
+  streamId?: string;
   eventName: StreamEventName;
   step: string;
   status: string;
@@ -138,6 +201,9 @@ export interface LiveTimelineItem {
   callIndex?: number;
   latencyMs?: number;
   retrievalConfidence?: number | null;
+  chunks?: RetrievedRunbookChunk[];
+  toolArguments?: Record<string, unknown>;
+  toolOutput?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
 }
 
@@ -145,6 +211,9 @@ export interface RcaPresentationState {
   incidentId: string;
   triageRunId: string | null;
   status: TriageRunStatus | "streaming";
+  incidentStatus: IncidentStatus | null;
+  acknowledgedAt: string | null;
+  resolvedAt: string | null;
   replayed: boolean;
   toolCallsCount: number;
   retrievalConfidence: number | null;
@@ -153,8 +222,22 @@ export interface RcaPresentationState {
   fallbackReason: string | null;
   evidenceSummary: EvidenceCitation[];
   recommendedActions: string[];
+  retrievedChunks: RetrievedRunbookChunk[];
+  toolCalls: McpToolTrace[];
+  humanVerdict: HumanVerdict | null;
+  verdictNote: string | null;
+  verdictAt: string | null;
   latencyMs: number | null;
 }
+
+export const KNOWN_SERVICES: readonly string[] = [
+  "checkout-api",
+  "session-gateway",
+  "edge-proxy",
+  "catalog-service",
+  "payment-worker",
+  "telemetry-ingestor",
+] as const;
 
 export const SCENARIO_DEFINITIONS: readonly ScenarioDefinition[] = [
   {

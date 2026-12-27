@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Sequence
+from typing import Any
 from uuid import UUID
 
 import redis.asyncio as redis_async
@@ -39,6 +41,74 @@ class RedisQueueClient:
     def queue_key(self) -> str:
         """Return the Redis list key used for pending triage incident IDs."""
         return f"{self._key_prefix}:triage_queue"
+
+    def stream_key(self, incident_id: UUID | str) -> str:
+        """Return the Redis Stream key for resumable incident SSE events."""
+        return f"{self._key_prefix}:stream:{incident_id}"
+
+    async def append_stream_event(
+        self,
+        incident_id: UUID | str,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        maxlen: int = 200,
+        ttl_seconds: int = 3600,
+    ) -> str | None:
+        """Append an SSE event to Redis Streams with bounded length and TTL (fail-open)."""
+        key = self.stream_key(incident_id)
+        try:
+            encoded = json.dumps(payload, default=str)
+            entry_id = await self._client.xadd(
+                key,
+                {"event": event_type, "data": encoded},
+                maxlen=maxlen,
+                approximate=True,
+            )
+            await self._client.expire(key, ttl_seconds)
+            return entry_id.decode("utf-8") if isinstance(entry_id, bytes) else str(entry_id)
+        except Exception as exc:
+            logger.warning("Redis XADD failed open (%s) for key=%s", type(exc).__name__, key)
+            return None
+
+    async def read_stream_events(
+        self,
+        incident_id: UUID | str,
+        *,
+        last_id: str = "0-0",
+        count: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Read missed Redis Stream events strictly after `last_id` (fail-open)."""
+        key = self.stream_key(incident_id)
+        min_id = "-" if last_id in {"", "0", "0-0"} else f"({last_id}"
+        try:
+            entries = await self._client.xrange(key, min=min_id, max="+", count=count)
+        except Exception as exc:
+            logger.warning("Redis XRANGE failed open (%s) for key=%s", type(exc).__name__, key)
+            return []
+
+        events: list[dict[str, Any]] = []
+        for entry_id, raw_fields in entries or ():
+            fields = raw_fields if isinstance(raw_fields, dict) else dict(raw_fields)
+            raw_event = fields.get("event") or fields.get(b"event") or "message"
+            raw_data = fields.get("data") or fields.get(b"data") or "{}"
+            evt_str = raw_event.decode("utf-8") if isinstance(raw_event, bytes) else str(raw_event)
+            data_str = raw_data.decode("utf-8") if isinstance(raw_data, bytes) else str(raw_data)
+            try:
+                parsed_data = json.loads(data_str)
+            except json.JSONDecodeError:
+                parsed_data = {}
+            entry_str = (
+                entry_id.decode("utf-8") if isinstance(entry_id, bytes) else str(entry_id)
+            )
+            events.append(
+                {
+                    "id": entry_str,
+                    "event": evt_str,
+                    "data": parsed_data if isinstance(parsed_data, dict) else {},
+                }
+            )
+        return events
 
     async def enqueue_incident(self, incident_id: UUID | str) -> int:
         """Push a single incident ID onto the tail of the triage queue."""

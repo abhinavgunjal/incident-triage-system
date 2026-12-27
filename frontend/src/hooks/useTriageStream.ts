@@ -1,20 +1,42 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { fetchEventSource } from "@microsoft/fetch-event-source";
 
 import { buildStreamUrl, fetchIncidentDetail } from "@/lib/api";
 import type {
   EvidenceCitation,
+  HumanVerdict,
   IncidentDetailResponse,
+  IncidentStatus,
   LiveTimelineItem,
+  McpToolTrace,
   PersistedTimelineEvent,
   RcaPresentationState,
+  RetrievedRunbookChunk,
   StreamEventName,
   TriageRunStatus,
 } from "@/types/triage";
 
 interface StreamHandlersOptions {
   onComplete?: () => void;
+}
+
+class FatalStreamError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.name = "FatalStreamError";
+    this.statusCode = statusCode;
+  }
+}
+
+class TransientStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TransientStreamError";
+  }
 }
 
 function mapPersistedEvent(
@@ -59,6 +81,10 @@ function mapPersistedEvent(
       typeof metadata.retrieval_confidence === "number"
         ? metadata.retrieval_confidence
         : undefined,
+    toolArguments:
+      metadata.arguments && typeof metadata.arguments === "object"
+        ? (metadata.arguments as Record<string, unknown>)
+        : undefined,
     metadata,
   };
 }
@@ -74,12 +100,27 @@ function buildStateFromDetail(detail: IncidentDetailResponse): {
       : detail.timeline_events;
   const timeline = rawEvents.map(mapPersistedEvent);
 
+  const toolCalls: McpToolTrace[] = timeline
+    .filter((item) => item.eventName === "mcp_tool_called" && item.toolName)
+    .map((item) => ({
+      callIndex: item.callIndex ?? null,
+      toolName: item.toolName ?? "unknown",
+      arguments: item.toolArguments ?? {},
+      output: item.toolOutput ?? {},
+      status: item.status,
+      latencyMs: item.latencyMs ?? null,
+    }));
+
   const fallbackStatus: TriageRunStatus =
     detail.status === "escalated" ? "escalated" : "queued";
+
   const rca: RcaPresentationState = {
     incidentId: detail.id,
     triageRunId: run?.triage_run_id ?? null,
     status: run?.status ?? fallbackStatus,
+    incidentStatus: detail.status,
+    acknowledgedAt: detail.acknowledged_at,
+    resolvedAt: detail.resolved_at,
     replayed: true,
     toolCallsCount: run?.tool_calls_count ?? 0,
     retrievalConfidence: run?.retrieval_confidence ?? null,
@@ -90,6 +131,11 @@ function buildStateFromDetail(detail: IncidentDetailResponse): {
       (detail.status === "escalated" ? "Insufficient Evidence - Escalate" : null),
     evidenceSummary: run?.evidence_summary ?? [],
     recommendedActions: run?.recommended_actions ?? [],
+    retrievedChunks: [],
+    toolCalls,
+    humanVerdict: run?.human_verdict ?? null,
+    verdictNote: run?.verdict_note ?? null,
+    verdictAt: run?.verdict_at ?? null,
     latencyMs: run?.latency_ms ?? null,
   };
 
@@ -97,6 +143,9 @@ function buildStateFromDetail(detail: IncidentDetailResponse): {
 }
 
 function safeParseJson(raw: string): Record<string, unknown> {
+  if (!raw || raw.trim().length === 0) {
+    return {};
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     return parsed && typeof parsed === "object"
@@ -107,10 +156,39 @@ function safeParseJson(raw: string): Record<string, unknown> {
   }
 }
 
+function createInitialRca(incidentId: string, replayed: boolean): RcaPresentationState {
+  return {
+    incidentId,
+    triageRunId: null,
+    status: "streaming",
+    incidentStatus: null,
+    acknowledgedAt: null,
+    resolvedAt: null,
+    replayed,
+    toolCallsCount: 0,
+    retrievalConfidence: null,
+    rcaConfidence: null,
+    rootCause: null,
+    fallbackReason: null,
+    evidenceSummary: [],
+    recommendedActions: [],
+    retrievedChunks: [],
+    toolCalls: [],
+    humanVerdict: null,
+    verdictNote: null,
+    verdictAt: null,
+    latencyMs: null,
+  };
+}
+
 export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const seqRef = useRef(0);
   const activeIncidentRef = useRef<string | null>(null);
+  const lastEventIdRef = useRef<string | null>(null);
+  const retryCountRef = useRef(0);
+  const manualStopRef = useRef(false);
+  const receivedDoneRef = useRef(false);
   const onCompleteRef = useRef(onComplete);
 
   useEffect(() => {
@@ -121,21 +199,55 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
   const [timeline, setTimeline] = useState<LiveTimelineItem[]>([]);
   const [rca, setRca] = useState<RcaPresentationState | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [canResume, setCanResume] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
 
-  const closeStream = useCallback(() => {
-    if (eventSourceRef.current !== null) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
+  const abortActiveRequest = useCallback(() => {
+    if (abortControllerRef.current !== null) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
-    setIsStreaming(false);
   }, []);
+
+  const stopStream = useCallback(() => {
+    manualStopRef.current = true;
+    abortActiveRequest();
+    setIsStreaming(false);
+    if (!receivedDoneRef.current && activeIncidentRef.current !== null) {
+      setCanResume(true);
+    }
+  }, [abortActiveRequest]);
 
   useEffect(() => {
     return () => {
-      closeStream();
+      abortActiveRequest();
     };
-  }, [closeStream]);
+  }, [abortActiveRequest]);
+
+  const hydrateDetailMetadata = useCallback(async (incidentId: string) => {
+    try {
+      const detail = await fetchIncidentDetail(incidentId);
+      if (activeIncidentRef.current !== incidentId) {
+        return;
+      }
+      const run = detail.latest_triage_run;
+      setRca((prev) =>
+        prev && prev.incidentId === incidentId
+          ? {
+              ...prev,
+              incidentStatus: detail.status,
+              acknowledgedAt: detail.acknowledged_at,
+              resolvedAt: detail.resolved_at,
+              humanVerdict: run?.human_verdict ?? prev.humanVerdict,
+              verdictNote: run?.verdict_note ?? prev.verdictNote,
+              verdictAt: run?.verdict_at ?? prev.verdictAt,
+            }
+          : prev,
+      );
+    } catch {
+      // Metadata hydration is best-effort after stream completion.
+    }
+  }, []);
 
   const loadFromDetailFallback = useCallback(
     async (incidentId: string, originalErrorMessage: string) => {
@@ -145,6 +257,8 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
           return;
         }
         const hydrated = buildStateFromDetail(detail);
+        receivedDoneRef.current = true;
+        setCanResume(false);
         setTimeline(hydrated.timeline);
         setRca(hydrated.rca);
         setStreamError(null);
@@ -157,40 +271,49 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
     [],
   );
 
-  const openIncidentStream = useCallback(
-    (incidentId: string, initialMeta?: { replayed?: boolean }) => {
-      closeStream();
-      activeIncidentRef.current = incidentId;
-      seqRef.current = 0;
+  const connectStream = useCallback(
+    (
+      incidentId: string,
+      options?: { replayed?: boolean; resume?: boolean },
+    ) => {
+      const isResume = Boolean(options?.resume);
+      abortActiveRequest();
+      manualStopRef.current = false;
+      retryCountRef.current = 0;
 
-      setSelectedIncidentId(incidentId);
+      if (!isResume) {
+        activeIncidentRef.current = incidentId;
+        lastEventIdRef.current = null;
+        receivedDoneRef.current = false;
+        seqRef.current = 0;
+        setSelectedIncidentId(incidentId);
+        setTimeline([]);
+        setRca(createInitialRca(incidentId, Boolean(options?.replayed)));
+      } else {
+        setRca((prev) =>
+          prev ? { ...prev, status: "streaming" } : createInitialRca(incidentId, false),
+        );
+      }
+
       setStreamError(null);
-      setTimeline([]);
+      setCanResume(false);
       setIsStreaming(true);
-      setRca({
-        incidentId,
-        triageRunId: null,
-        status: "streaming",
-        replayed: Boolean(initialMeta?.replayed),
-        toolCallsCount: 0,
-        retrievalConfidence: null,
-        rcaConfidence: null,
-        rootCause: null,
-        fallbackReason: null,
-        evidenceSummary: [],
-        recommendedActions: [],
-        latencyMs: null,
-      });
 
-      const source = new EventSource(buildStreamUrl(incidentId));
-      eventSourceRef.current = source;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
-      const appendItem = (eventName: StreamEventName, data: Record<string, unknown>) => {
+      const appendTimelineItem = (
+        eventName: StreamEventName,
+        streamId: string | undefined,
+        data: Record<string, unknown>,
+      ) => {
         if (activeIncidentRef.current !== incidentId) {
           return;
         }
         seqRef.current += 1;
-        const itemId = `${incidentId}-${eventName}-${seqRef.current}`;
+        const itemId = streamId
+          ? `${incidentId}-${eventName}-${streamId}`
+          : `${incidentId}-${eventName}-${seqRef.current}`;
         const timestamp =
           typeof data.timestamp === "string"
             ? data.timestamp
@@ -211,8 +334,21 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
               : `Workflow finished (${String(data.status ?? "done")})`;
         }
 
+        const chunks = Array.isArray(data.chunks)
+          ? (data.chunks as RetrievedRunbookChunk[])
+          : undefined;
+        const toolArgs =
+          data.arguments && typeof data.arguments === "object"
+            ? (data.arguments as Record<string, unknown>)
+            : undefined;
+        const toolOut =
+          data.output && typeof data.output === "object"
+            ? (data.output as Record<string, unknown>)
+            : undefined;
+
         const item: LiveTimelineItem = {
           id: itemId,
+          streamId,
           eventName,
           step: typeof data.step === "string" ? data.step : eventName,
           status: typeof data.status === "string" ? data.status : "completed",
@@ -225,168 +361,339 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
             typeof data.retrieval_confidence === "number"
               ? data.retrieval_confidence
               : undefined,
+          chunks,
+          toolArguments: toolArgs,
+          toolOutput: toolOut,
           metadata:
             data.metadata && typeof data.metadata === "object"
               ? (data.metadata as Record<string, unknown>)
               : undefined,
         };
 
-        setTimeline((prev) => [...prev, item]);
+        setTimeline((prev) => {
+          if (streamId && prev.some((existing) => existing.streamId === streamId)) {
+            return prev;
+          }
+          return [...prev, item];
+        });
       };
 
-      source.addEventListener("classified", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("classified", data);
-      });
+      const requestHeaders: Record<string, string> = {
+        Accept: "text/event-stream",
+      };
+      if (isResume && lastEventIdRef.current) {
+        requestHeaders["Last-Event-ID"] = lastEventIdRef.current;
+      }
 
-      source.addEventListener("runbooks_retrieved", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("runbooks_retrieved", data);
-        if (typeof data.retrieval_confidence === "number") {
-          const conf = data.retrieval_confidence;
-          setRca((prev) =>
-            prev ? { ...prev, retrievalConfidence: conf } : prev,
-          );
-        }
-      });
+      void fetchEventSource(buildStreamUrl(incidentId), {
+        method: "GET",
+        headers: requestHeaders,
+        signal: controller.signal,
+        openWhenHidden: true,
 
-      source.addEventListener("mcp_tool_called", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("mcp_tool_called", data);
-        const callIndex = typeof data.call_index === "number" ? data.call_index : null;
-        if (callIndex !== null) {
-          setRca((prev) =>
-            prev
-              ? { ...prev, toolCallsCount: Math.max(prev.toolCallsCount, callIndex) }
-              : prev,
-          );
-        }
-      });
-
-      source.addEventListener("rca_generated", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("rca_generated", data);
-        setRca((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: "completed",
-                rootCause:
-                  typeof data.root_cause === "string" ? data.root_cause : prev.rootCause,
-                rcaConfidence:
-                  typeof data.confidence === "number"
-                    ? data.confidence
-                    : prev.rcaConfidence,
-                evidenceSummary: Array.isArray(data.evidence_summary)
-                  ? (data.evidence_summary as EvidenceCitation[])
-                  : prev.evidenceSummary,
-                recommendedActions: Array.isArray(data.recommended_actions)
-                  ? data.recommended_actions.map(String)
-                  : prev.recommendedActions,
+        async onopen(response) {
+          const contentType = response.headers.get("content-type") ?? "";
+          if (response.ok && contentType.includes("text/event-stream")) {
+            retryCountRef.current = 0;
+            return;
+          }
+          if (response.status >= 400 && response.status < 500) {
+            let detail = `Stream request failed (HTTP ${response.status})`;
+            try {
+              const errJson = (await response.json()) as { detail?: unknown };
+              if (typeof errJson.detail === "string" && errJson.detail.trim()) {
+                detail = errJson.detail;
               }
-            : prev,
-        );
-      });
+            } catch {
+              // Ignore non-JSON bodies
+            }
+            if (response.status === 429) {
+              const retryAfter = response.headers.get("retry-after");
+              detail = retryAfter
+                ? `${detail} (retry after ${retryAfter}s)`
+                : detail;
+            }
+            throw new FatalStreamError(detail, response.status);
+          }
+          throw new TransientStreamError(
+            `Unexpected SSE stream status HTTP ${response.status}`,
+          );
+        },
 
-      source.addEventListener("escalated", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("escalated", data);
-        setRca((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: "escalated",
-                fallbackReason:
-                  typeof data.fallback_reason === "string"
-                    ? data.fallback_reason
-                    : "Insufficient Evidence - Escalate",
+        onmessage(msg) {
+          if (activeIncidentRef.current !== incidentId) {
+            return;
+          }
+          if (msg.id) {
+            lastEventIdRef.current = msg.id;
+          }
+          if (!msg.event) {
+            return;
+          }
+          const eventName = msg.event as StreamEventName;
+          const data = safeParseJson(msg.data);
+          appendTimelineItem(eventName, msg.id || undefined, data);
+
+          if (eventName === "runbooks_retrieved") {
+            const conf =
+              typeof data.retrieval_confidence === "number"
+                ? data.retrieval_confidence
+                : null;
+            const chunks = Array.isArray(data.chunks)
+              ? (data.chunks as RetrievedRunbookChunk[])
+              : [];
+            setRca((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    retrievalConfidence: conf ?? prev.retrievalConfidence,
+                    retrievedChunks:
+                      chunks.length > 0 ? chunks : prev.retrievedChunks,
+                  }
+                : prev,
+            );
+          } else if (eventName === "mcp_tool_called") {
+            const callIndex =
+              typeof data.call_index === "number" ? data.call_index : null;
+            const toolName =
+              typeof data.tool_name === "string" ? data.tool_name : "unknown";
+            const trace: McpToolTrace = {
+              callIndex,
+              toolName,
+              arguments:
+                data.arguments && typeof data.arguments === "object"
+                  ? (data.arguments as Record<string, unknown>)
+                  : {},
+              output:
+                data.output && typeof data.output === "object"
+                  ? (data.output as Record<string, unknown>)
+                  : {},
+              status: typeof data.status === "string" ? data.status : "ok",
+              latencyMs:
+                typeof data.latency_ms === "number" ? data.latency_ms : null,
+            };
+            setRca((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    toolCallsCount:
+                      callIndex !== null
+                        ? Math.max(prev.toolCallsCount, callIndex)
+                        : prev.toolCallsCount,
+                    toolCalls: [...prev.toolCalls, trace],
+                  }
+                : prev,
+            );
+          } else if (eventName === "rca_generated") {
+            setRca((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: "completed",
+                    rootCause:
+                      typeof data.root_cause === "string"
+                        ? data.root_cause
+                        : prev.rootCause,
+                    rcaConfidence:
+                      typeof data.confidence === "number"
+                        ? data.confidence
+                        : prev.rcaConfidence,
+                    evidenceSummary: Array.isArray(data.evidence_summary)
+                      ? (data.evidence_summary as EvidenceCitation[])
+                      : prev.evidenceSummary,
+                    recommendedActions: Array.isArray(data.recommended_actions)
+                      ? data.recommended_actions.map(String)
+                      : prev.recommendedActions,
+                  }
+                : prev,
+            );
+          } else if (eventName === "escalated") {
+            setRca((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: "escalated",
+                    fallbackReason:
+                      typeof data.fallback_reason === "string"
+                        ? data.fallback_reason
+                        : "Insufficient Evidence - Escalate",
+                    retrievalConfidence:
+                      typeof data.retrieval_confidence === "number"
+                        ? data.retrieval_confidence
+                        : prev.retrievalConfidence,
+                  }
+                : prev,
+            );
+          } else if (eventName === "timed_out") {
+            setRca((prev) => (prev ? { ...prev, status: "timed_out" } : prev));
+          } else if (eventName === "failed") {
+            setRca((prev) => (prev ? { ...prev, status: "failed" } : prev));
+          } else if (eventName === "done") {
+            receivedDoneRef.current = true;
+            setCanResume(false);
+            setRca((prev) => {
+              const finalStatus =
+                typeof data.status === "string"
+                  ? (data.status as TriageRunStatus)
+                  : prev?.status ?? "completed";
+              return {
+                incidentId,
+                triageRunId:
+                  typeof data.triage_run_id === "string"
+                    ? data.triage_run_id
+                    : prev?.triageRunId ?? null,
+                status: finalStatus,
+                incidentStatus:
+                  finalStatus === "escalated" ? "escalated" : prev?.incidentStatus ?? "open",
+                acknowledgedAt: prev?.acknowledgedAt ?? null,
+                resolvedAt: prev?.resolvedAt ?? null,
+                replayed: Boolean(data.replayed),
+                toolCallsCount:
+                  typeof data.tool_calls_count === "number"
+                    ? data.tool_calls_count
+                    : prev?.toolCallsCount ?? 0,
                 retrievalConfidence:
                   typeof data.retrieval_confidence === "number"
                     ? data.retrieval_confidence
-                    : prev.retrievalConfidence,
-              }
-            : prev,
-        );
-      });
+                    : prev?.retrievalConfidence ?? null,
+                rcaConfidence: prev?.rcaConfidence ?? null,
+                rootCause:
+                  typeof data.root_cause === "string"
+                    ? data.root_cause
+                    : prev?.rootCause ?? null,
+                fallbackReason:
+                  typeof data.fallback_reason === "string"
+                    ? data.fallback_reason
+                    : prev?.fallbackReason ?? null,
+                evidenceSummary: Array.isArray(data.evidence_summary)
+                  ? (data.evidence_summary as EvidenceCitation[])
+                  : prev?.evidenceSummary ?? [],
+                recommendedActions: Array.isArray(data.recommended_actions)
+                  ? data.recommended_actions.map(String)
+                  : prev?.recommendedActions ?? [],
+                retrievedChunks: prev?.retrievedChunks ?? [],
+                toolCalls: prev?.toolCalls ?? [],
+                humanVerdict: prev?.humanVerdict ?? null,
+                verdictNote: prev?.verdictNote ?? null,
+                verdictAt: prev?.verdictAt ?? null,
+                latencyMs:
+                  typeof data.latency_ms === "number"
+                    ? data.latency_ms
+                    : prev?.latencyMs ?? null,
+              };
+            });
+            controller.abort();
+            if (abortControllerRef.current === controller) {
+              abortControllerRef.current = null;
+            }
+            setIsStreaming(false);
+            void hydrateDetailMetadata(incidentId);
+            onCompleteRef.current?.();
+          }
+        },
 
-      source.addEventListener("timed_out", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("timed_out", data);
-        setRca((prev) => (prev ? { ...prev, status: "timed_out" } : prev));
-      });
+        onerror(err) {
+          if (manualStopRef.current || controller.signal.aborted) {
+            throw err;
+          }
+          if (err instanceof FatalStreamError) {
+            if (err.statusCode === 409) {
+              void loadFromDetailFallback(incidentId, err.message);
+            } else if (activeIncidentRef.current === incidentId) {
+              setStreamError(err.message);
+            }
+            setIsStreaming(false);
+            throw err;
+          }
 
-      source.addEventListener("failed", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("failed", data);
-        setRca((prev) => (prev ? { ...prev, status: "failed" } : prev));
-      });
+          retryCountRef.current += 1;
+          if (retryCountRef.current > 3) {
+            if (activeIncidentRef.current === incidentId) {
+              setStreamError("SSE stream disconnected after 3 retry attempts.");
+              setCanResume(true);
+            }
+            setIsStreaming(false);
+            throw err;
+          }
 
-      source.addEventListener("done", (evt) => {
-        const data = safeParseJson((evt as MessageEvent<string>).data);
-        appendItem("done", data);
-        setRca((prev) => {
-          const finalStatus =
-            typeof data.status === "string"
-              ? (data.status as TriageRunStatus)
-              : prev?.status ?? "completed";
-          return {
-            incidentId,
-            triageRunId:
-              typeof data.triage_run_id === "string"
-                ? data.triage_run_id
-                : prev?.triageRunId ?? null,
-            status: finalStatus,
-            replayed: Boolean(data.replayed),
-            toolCallsCount:
-              typeof data.tool_calls_count === "number"
-                ? data.tool_calls_count
-                : prev?.toolCallsCount ?? 0,
-            retrievalConfidence:
-              typeof data.retrieval_confidence === "number"
-                ? data.retrieval_confidence
-                : prev?.retrievalConfidence ?? null,
-            rcaConfidence: prev?.rcaConfidence ?? null,
-            rootCause:
-              typeof data.root_cause === "string"
-                ? data.root_cause
-                : prev?.rootCause ?? null,
-            fallbackReason:
-              typeof data.fallback_reason === "string"
-                ? data.fallback_reason
-                : prev?.fallbackReason ?? null,
-            evidenceSummary: Array.isArray(data.evidence_summary)
-              ? (data.evidence_summary as EvidenceCitation[])
-              : prev?.evidenceSummary ?? [],
-            recommendedActions: Array.isArray(data.recommended_actions)
-              ? data.recommended_actions.map(String)
-              : prev?.recommendedActions ?? [],
-            latencyMs:
-              typeof data.latency_ms === "number"
-                ? data.latency_ms
-                : prev?.latencyMs ?? null,
-          };
+          const baseDelay = Math.min(8000, 1000 * 2 ** (retryCountRef.current - 1));
+          const jitter = Math.floor(Math.random() * 400);
+          return baseDelay + jitter;
+        },
+      })
+        .then(() => {
+          if (
+            activeIncidentRef.current === incidentId &&
+            !receivedDoneRef.current &&
+            !manualStopRef.current
+          ) {
+            setIsStreaming(false);
+            setCanResume(true);
+          }
+        })
+        .catch(() => {
+          if (activeIncidentRef.current === incidentId) {
+            setIsStreaming(false);
+          }
         });
-        source.close();
-        if (eventSourceRef.current === source) {
-          eventSourceRef.current = null;
-        }
-        setIsStreaming(false);
-        onCompleteRef.current?.();
-      });
-
-      source.onerror = () => {
-        source.close();
-        if (eventSourceRef.current === source) {
-          eventSourceRef.current = null;
-        }
-        setIsStreaming(false);
-        void loadFromDetailFallback(
-          incidentId,
-          "SSE stream disconnected or incident could not be claimed.",
-        );
-      };
     },
-    [closeStream, loadFromDetailFallback],
+    [abortActiveRequest, hydrateDetailMetadata, loadFromDetailFallback],
+  );
+
+  const openIncidentStream = useCallback(
+    (incidentId: string, initialMeta?: { replayed?: boolean }) => {
+      connectStream(incidentId, { replayed: initialMeta?.replayed, resume: false });
+    },
+    [connectStream],
+  );
+
+  const resumeStream = useCallback(() => {
+    if (!activeIncidentRef.current || receivedDoneRef.current) {
+      return;
+    }
+    connectStream(activeIncidentRef.current, { resume: true });
+  }, [connectStream]);
+
+  const applyLifecycleUpdate = useCallback(
+    (update: {
+      incidentId: string;
+      status: IncidentStatus;
+      acknowledgedAt: string | null;
+      resolvedAt: string | null;
+    }) => {
+      setRca((prev) =>
+        prev && prev.incidentId === update.incidentId
+          ? {
+              ...prev,
+              incidentStatus: update.status,
+              acknowledgedAt: update.acknowledgedAt,
+              resolvedAt: update.resolvedAt,
+            }
+          : prev,
+      );
+    },
+    [],
+  );
+
+  const applyVerdictUpdate = useCallback(
+    (update: {
+      incidentId: string;
+      verdict: HumanVerdict;
+      note: string | null;
+      verdictAt: string;
+    }) => {
+      setRca((prev) =>
+        prev && prev.incidentId === update.incidentId
+          ? {
+              ...prev,
+              humanVerdict: update.verdict,
+              verdictNote: update.note,
+              verdictAt: update.verdictAt,
+            }
+          : prev,
+      );
+    },
+    [],
   );
 
   return {
@@ -394,8 +701,12 @@ export function useTriageStream({ onComplete }: StreamHandlersOptions = {}) {
     timeline,
     rca,
     isStreaming,
+    canResume,
     streamError,
     openIncidentStream,
-    closeStream,
+    stopStream,
+    resumeStream,
+    applyLifecycleUpdate,
+    applyVerdictUpdate,
   };
 }

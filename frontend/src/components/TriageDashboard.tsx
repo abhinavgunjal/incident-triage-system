@@ -11,15 +11,26 @@ import {
   fetchHealthStatus,
   fetchIncidents,
   simulateScenario,
+  submitIncidentVerdict,
+  updateIncidentStatus,
 } from "@/lib/api";
 import type {
   HealthStatusResponse,
+  HumanVerdict,
+  IncidentListFilters,
   IncidentListItem,
+  LifecycleTargetStatus,
   ScenarioId,
 } from "@/types/triage";
 
 export function TriageDashboard() {
   const [incidents, setIncidents] = useState<IncidentListItem[]>([]);
+  const [filters, setFilters] = useState<IncidentListFilters>({
+    limit: 20,
+    status: "",
+    severity: "",
+    service: "",
+  });
   const [isLoadingIncidents, setIsLoadingIncidents] = useState(true);
   const [incidentsError, setIncidentsError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthStatusResponse | null>(null);
@@ -28,42 +39,59 @@ export function TriageDashboard() {
   const [isSimulating, setIsSimulating] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const refreshIncidents = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const response = await fetchIncidents(20, signal);
-      if (!signal?.aborted) {
-        setIncidents(response.incidents);
-        setIncidentsError(null);
+  const refreshIncidents = useCallback(
+    async (activeFilters: IncidentListFilters, signal?: AbortSignal) => {
+      try {
+        const response = await fetchIncidents(activeFilters, signal);
+        if (!signal?.aborted) {
+          setIncidents(response.incidents);
+          setIncidentsError(null);
+        }
+      } catch (error) {
+        if (signal?.aborted) {
+          return;
+        }
+        setIncidentsError(
+          error instanceof Error ? error.message : "Failed to load incidents.",
+        );
+      } finally {
+        if (!signal?.aborted) {
+          setIsLoadingIncidents(false);
+        }
       }
-    } catch (error) {
-      if (signal?.aborted) {
-        return;
-      }
-      setIncidentsError(
-        error instanceof Error ? error.message : "Failed to load incidents.",
-      );
-    } finally {
-      if (!signal?.aborted) {
-        setIsLoadingIncidents(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   const handleManualRefresh = useCallback(() => {
     setIsLoadingIncidents(true);
-    void refreshIncidents();
-  }, [refreshIncidents]);
+    void refreshIncidents(filters);
+  }, [filters, refreshIncidents]);
+
+  const handleChangeFilters = useCallback(
+    (nextFilters: IncidentListFilters) => {
+      setFilters(nextFilters);
+      setIsLoadingIncidents(true);
+      void refreshIncidents(nextFilters);
+    },
+    [refreshIncidents],
+  );
 
   const {
     selectedIncidentId,
     timeline,
     rca,
     isStreaming,
+    canResume,
     streamError,
     openIncidentStream,
+    stopStream,
+    resumeStream,
+    applyLifecycleUpdate,
+    applyVerdictUpdate,
   } = useTriageStream({
     onComplete: () => {
-      void refreshIncidents();
+      void refreshIncidents(filters);
     },
   });
 
@@ -73,7 +101,7 @@ export function TriageDashboard() {
     async function loadInitial() {
       const [healthResult] = await Promise.all([
         fetchHealthStatus(controller.signal),
-        refreshIncidents(controller.signal),
+        refreshIncidents({ limit: 20 }, controller.signal),
       ]);
       if (!controller.signal.aborted) {
         setHealth(healthResult);
@@ -92,7 +120,7 @@ export function TriageDashboard() {
       try {
         const result = await simulateScenario(scenario);
         openIncidentStream(result.incident_id, { replayed: false });
-        void refreshIncidents();
+        void refreshIncidents(filters);
       } catch (error) {
         setActionError(
           error instanceof Error
@@ -103,7 +131,7 @@ export function TriageDashboard() {
         setIsSimulating(false);
       }
     },
-    [openIncidentStream, refreshIncidents],
+    [filters, openIncidentStream, refreshIncidents],
   );
 
   const handleSelectIncident = useCallback(
@@ -113,6 +141,48 @@ export function TriageDashboard() {
       openIncidentStream(incidentId, { replayed: false });
     },
     [openIncidentStream],
+  );
+
+  const handleUpdateLifecycle = useCallback(
+    async (incidentId: string, targetStatus: LifecycleTargetStatus) => {
+      setActionError(null);
+      try {
+        const updated = await updateIncidentStatus(incidentId, targetStatus);
+        applyLifecycleUpdate({
+          incidentId,
+          status: updated.status,
+          acknowledgedAt: updated.acknowledged_at,
+          resolvedAt: updated.resolved_at,
+        });
+        void refreshIncidents(filters);
+      } catch (error) {
+        setActionError(
+          error instanceof Error ? error.message : "Failed to update status.",
+        );
+      }
+    },
+    [applyLifecycleUpdate, filters, refreshIncidents],
+  );
+
+  const handleSubmitVerdict = useCallback(
+    async (incidentId: string, verdict: HumanVerdict, note?: string) => {
+      setActionError(null);
+      try {
+        const saved = await submitIncidentVerdict(incidentId, verdict, note);
+        applyVerdictUpdate({
+          incidentId,
+          verdict: saved.human_verdict,
+          note: saved.verdict_note,
+          verdictAt: saved.verdict_at,
+        });
+        void refreshIncidents(filters);
+      } catch (error) {
+        setActionError(
+          error instanceof Error ? error.message : "Failed to record verdict.",
+        );
+      }
+    },
+    [applyVerdictUpdate, filters, refreshIncidents],
   );
 
   const combinedBannerError = actionError ?? streamError;
@@ -142,10 +212,12 @@ export function TriageDashboard() {
         <div className="lg:col-span-4">
           <IncidentsSidebar
             incidents={incidents}
+            filters={filters}
             selectedIncidentId={selectedIncidentId}
             isLoading={isLoadingIncidents}
             errorMessage={incidentsError}
             onSelectIncident={handleSelectIncident}
+            onChangeFilters={handleChangeFilters}
             onRefresh={handleManualRefresh}
           />
         </div>
@@ -155,10 +227,17 @@ export function TriageDashboard() {
             items={timeline}
             toolCallsCount={rca?.toolCallsCount ?? 0}
             isStreaming={isStreaming}
+            canResume={canResume}
             replayed={rca?.replayed ?? false}
             selectedIncidentId={selectedIncidentId}
+            onStop={stopStream}
+            onResume={resumeStream}
           />
-          <RcaCard rca={rca} />
+          <RcaCard
+            rca={rca}
+            onUpdateStatus={handleUpdateLifecycle}
+            onSubmitVerdict={handleSubmitVerdict}
+          />
         </div>
       </div>
     </div>

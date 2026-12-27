@@ -101,7 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=resolved_settings.cors_origins_list,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Webhook-Secret"],
+        allow_headers=["Content-Type", "X-Webhook-Secret", "Last-Event-ID"],
     )
 
     @app.exception_handler(asyncpg.PostgresError)

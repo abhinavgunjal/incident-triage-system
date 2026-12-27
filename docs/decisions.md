@@ -121,6 +121,18 @@
   - Extend lifecycle APIs (`PATCH /incidents/{id}/status`, `POST /incidents/{id}/verdict`, filtered `GET /incidents`) and protect write routes via pure-ASGI `WriteRateLimitMiddleware` (`INCR` + `EXPIRE` only on first hit in window, fail-open on Redis errors) plus `SecurityHeadersMiddleware` (`nosniff`, `DENY`, `strict-origin-when-cross-origin`) without buffering SSE streams.
 - **Consequences**: Schema migrations are tracked cleanly (`0002`), Alertmanager retries and resolutions are idempotent, closed-loop operator verdicts are persisted on `triage_runs`, and write routes are protected at 1-2 Redis commands per request.
 
+## ADR-016: Resumable Redis Streams SSE, `@microsoft/fetch-event-source`, and Glass-Box Operator UX
+- **Date**: 2026-12-27
+- **Status**: Accepted
+- **Context**: Native browser `EventSource` silently auto-retries even on `429` rate limits and cannot read structured error JSON on `4xx` responses, while transient mobile/proxy disconnects during live triage can drop mid-stream events. Free-tier Upstash Redis also requires bounded memory and zero background polling.
+- **Decision**:
+  - Record live SSE events to per-incident Redis Streams (`triage:stream:{incident_id}`) using `XADD` (`maxlen=200, approximate=True`) + `EXPIRE` (`3600s` TTL), failing open cleanly if Redis is unreachable.
+  - Validate `Last-Event-ID` (`^\d+-\d+$`) on `GET /api/v1/incidents/{id}/stream` and emit `: ping` keepalives every 15s: reconnects replay strictly missed entries via exclusive `XRANGE` (`(<last_id>`), falling back to PostgreSQL `triage_runs.timeline_events` once Redis TTL expires, while exposing `Last-Event-ID` in `CORSMiddleware` `allow_headers`.
+  - Switch the Next.js streaming hook to `@microsoft/fetch-event-source` (`onopen` halts immediately on `4xx`/`429`, caps transient retries at 3 with jittered exponential backoff, and supports manual `Stop` / `Resume` using `Last-Event-ID`).
+  - Surface numbered glass-box citation panels (`[1]`, `[2]`), expandable MCP inputs/outputs, lifecycle controls (`Acknowledge`/`Resolve`/`Reopen`), human verdicts (`Confirm RCA`/`Override RCA`), faceted sidebar filters, and strict CSP/security response headers in `frontend/next.config.ts`.
+- **Consequences**: Transient disconnects resume losslessly without re-running LangGraph or duplicating events, rate-limit `429` errors stop gracefully, and operators can inspect full runbook/MCP provenance and record review verdicts end to end.
+
+
 
 
 

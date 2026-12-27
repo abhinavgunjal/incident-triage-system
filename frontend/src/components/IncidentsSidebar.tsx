@@ -2,23 +2,50 @@
 
 import { StatusBadge } from "@/components/StatusBadge";
 import { formatClockTime } from "@/lib/format";
-import type { IncidentListItem } from "@/types/triage";
+import {
+  KNOWN_SERVICES,
+  type IncidentListFilters,
+  type IncidentListItem,
+  type IncidentSeverity,
+  type IncidentStatus,
+} from "@/types/triage";
 
 interface IncidentsSidebarProps {
   incidents: IncidentListItem[];
+  filters: IncidentListFilters;
   selectedIncidentId: string | null;
   isLoading: boolean;
   errorMessage: string | null;
   onSelectIncident: (incidentId: string) => void;
+  onChangeFilters: (next: IncidentListFilters) => void;
   onRefresh: () => void;
 }
 
+const STATUS_OPTIONS: readonly (IncidentStatus | "")[] = [
+  "",
+  "open",
+  "triaging",
+  "acknowledged",
+  "resolved",
+  "escalated",
+];
+
+const SEVERITY_OPTIONS: readonly (IncidentSeverity | "")[] = [
+  "",
+  "sev1",
+  "sev2",
+  "sev3",
+  "sev4",
+];
+
 export function IncidentsSidebar({
   incidents,
+  filters,
   selectedIncidentId,
   isLoading,
   errorMessage,
   onSelectIncident,
+  onChangeFilters,
   onRefresh,
 }: IncidentsSidebarProps) {
   return (
@@ -42,6 +69,64 @@ export function IncidentsSidebar({
         </button>
       </div>
 
+      {/* Compact Faceted Filters */}
+      <div className="mb-3 grid grid-cols-3 gap-1.5">
+        <select
+          aria-label="Filter by incident status"
+          value={filters.status ?? ""}
+          onChange={(evt) =>
+            onChangeFilters({
+              ...filters,
+              status: evt.target.value as IncidentStatus | "",
+            })
+          }
+          className="rounded border border-slate-700/80 bg-slate-950 px-1.5 py-1 font-mono text-[10px] text-slate-200 focus:border-sky-500 focus:outline-none"
+        >
+          {STATUS_OPTIONS.map((opt) => (
+            <option key={opt || "all-status"} value={opt}>
+              {opt ? `Status: ${opt}` : "Status: all"}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label="Filter by incident severity"
+          value={filters.severity ?? ""}
+          onChange={(evt) =>
+            onChangeFilters({
+              ...filters,
+              severity: evt.target.value as IncidentSeverity | "",
+            })
+          }
+          className="rounded border border-slate-700/80 bg-slate-950 px-1.5 py-1 font-mono text-[10px] text-slate-200 focus:border-sky-500 focus:outline-none"
+        >
+          {SEVERITY_OPTIONS.map((opt) => (
+            <option key={opt || "all-severity"} value={opt}>
+              {opt ? `Sev: ${opt}` : "Sev: all"}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label="Filter by service"
+          value={filters.service ?? ""}
+          onChange={(evt) =>
+            onChangeFilters({
+              ...filters,
+              service: evt.target.value,
+            })
+          }
+          className="rounded border border-slate-700/80 bg-slate-950 px-1.5 py-1 font-mono text-[10px] text-slate-200 focus:border-sky-500 focus:outline-none"
+        >
+          <option value="">Svc: all</option>
+          {KNOWN_SERVICES.map((svc) => (
+            <option key={svc} value={svc}>
+              {svc}
+            </option>
+          ))}
+        </select>
+      </div>
+
       {errorMessage ? (
         <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
           {errorMessage}
@@ -53,12 +138,12 @@ export function IncidentsSidebar({
           <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 p-4 text-center text-xs text-slate-400">
             {isLoading
               ? "Loading incidents..."
-              : "No incidents recorded yet. Simulate one above."}
+              : "No matching incidents found. Clear filters or simulate one."}
           </div>
         ) : (
           incidents.map((inc) => {
             const selected = inc.id === selectedIncidentId;
-            const displayStatus = inc.latest_triage_status ?? inc.status;
+            const displayStatus = inc.status !== "open" ? inc.status : (inc.latest_triage_status ?? inc.status);
             const summaryText =
               inc.latest_root_cause ?? inc.latest_fallback_reason ?? inc.title;
 
@@ -77,9 +162,12 @@ export function IncidentsSidebar({
                   <span className="truncate font-mono text-[11px] font-semibold text-slate-200">
                     {inc.service}
                   </span>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center justify-end gap-1">
                     <StatusBadge status={inc.severity} />
                     <StatusBadge status={displayStatus} />
+                    {inc.human_verdict ? (
+                      <StatusBadge status={inc.human_verdict} />
+                    ) : null}
                   </div>
                 </div>
 

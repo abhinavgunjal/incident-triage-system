@@ -1,9 +1,14 @@
 import type {
   HealthStatusResponse,
+  HumanVerdict,
   IncidentDetailResponse,
+  IncidentListFilters,
   IncidentListResponse,
+  IncidentStatusUpdateResponse,
+  LifecycleTargetStatus,
   ScenarioId,
   SimulateScenarioResponse,
+  TriageVerdictResponse,
 } from "@/types/triage";
 
 const DEFAULT_API_BASE_URL = "http://localhost:8000";
@@ -22,6 +27,12 @@ async function readErrorDetail(response: Response): Promise<string> {
   try {
     const payload = (await response.json()) as { detail?: unknown };
     if (typeof payload.detail === "string" && payload.detail.trim().length > 0) {
+      if (response.status === 429) {
+        const retryAfter = response.headers.get("retry-after");
+        return retryAfter
+          ? `${payload.detail} (retry after ${retryAfter}s)`
+          : payload.detail;
+      }
       return payload.detail;
     }
   } catch {
@@ -31,12 +42,25 @@ async function readErrorDetail(response: Response): Promise<string> {
 }
 
 export async function fetchIncidents(
-  limit = 20,
+  filters: IncidentListFilters | number = 20,
   signal?: AbortSignal,
 ): Promise<IncidentListResponse> {
-  const boundedLimit = Math.min(50, Math.max(1, Math.trunc(limit)));
+  const normalized: IncidentListFilters =
+    typeof filters === "number" ? { limit: filters } : filters;
+  const boundedLimit = Math.min(50, Math.max(1, Math.trunc(normalized.limit ?? 20)));
+  const params = new URLSearchParams({ limit: String(boundedLimit) });
+  if (normalized.status) {
+    params.set("status", normalized.status);
+  }
+  if (normalized.severity) {
+    params.set("severity", normalized.severity);
+  }
+  if (normalized.service && normalized.service.trim().length > 0) {
+    params.set("service", normalized.service.trim());
+  }
+
   const response = await fetch(
-    `${getApiBaseUrl()}/api/v1/incidents?limit=${boundedLimit}`,
+    `${getApiBaseUrl()}/api/v1/incidents?${params.toString()}`,
     {
       method: "GET",
       headers: { Accept: "application/json" },
@@ -84,6 +108,52 @@ export async function simulateScenario(
     throw new Error(await readErrorDetail(response));
   }
   return (await response.json()) as SimulateScenarioResponse;
+}
+
+export async function updateIncidentStatus(
+  incidentId: string,
+  status: LifecycleTargetStatus,
+): Promise<IncidentStatusUpdateResponse> {
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/incidents/${encodeURIComponent(incidentId)}/status`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ status }),
+      cache: "no-store",
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await readErrorDetail(response));
+  }
+  return (await response.json()) as IncidentStatusUpdateResponse;
+}
+
+export async function submitIncidentVerdict(
+  incidentId: string,
+  verdict: HumanVerdict,
+  note?: string,
+): Promise<TriageVerdictResponse> {
+  const cleanedNote = note?.trim() ? note.trim() : null;
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/v1/incidents/${encodeURIComponent(incidentId)}/verdict`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ verdict, note: cleanedNote }),
+      cache: "no-store",
+    },
+  );
+  if (!response.ok) {
+    throw new Error(await readErrorDetail(response));
+  }
+  return (await response.json()) as TriageVerdictResponse;
 }
 
 export async function fetchHealthStatus(

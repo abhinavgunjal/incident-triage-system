@@ -441,6 +441,18 @@ def _events_from_node_update(
                     },
                 }
             ]
+        compact_chunks = [
+            {
+                "title": chunk.get("title"),
+                "section": chunk.get("section"),
+                "source_path": chunk.get("source_path"),
+                "content": str(chunk.get("content", ""))[:600],
+                "cosine_similarity": chunk.get("cosine_similarity"),
+                "fts_rank": chunk.get("fts_rank"),
+                "rrf_score": chunk.get("rrf_score"),
+            }
+            for chunk in (delta.get("retrieved_chunks") or [])[:4]
+        ]
         return [
             {
                 "event": "runbooks_retrieved",
@@ -451,6 +463,7 @@ def _events_from_node_update(
                     "retrieval_confidence": delta.get("retrieval_confidence", 0.0),
                     "detail": latest_timeline.get("detail", ""),
                     "metadata": latest_timeline.get("metadata", {}),
+                    "chunks": compact_chunks,
                 },
             }
         ]
@@ -478,6 +491,8 @@ def _events_from_node_update(
                         "step": "diagnose_with_mcp",
                         "call_index": last_rec.get("call_index"),
                         "tool_name": last_rec.get("tool_name"),
+                        "arguments": last_rec.get("arguments", {}),
+                        "output": last_rec.get("output", {}),
                         "status": last_rec.get("status"),
                         "latency_ms": last_rec.get("latency_ms"),
                         "timestamp": timestamp,
@@ -575,6 +590,7 @@ def _replay_sse_events(prep: StreamPreparation) -> list[dict[str, Any]]:
                         "step": step,
                         "call_index": metadata.get("call_index"),
                         "tool_name": metadata.get("tool_name"),
+                        "arguments": metadata.get("arguments", {}),
                         "status": "ok" if status_val == "completed" else status_val,
                         "latency_ms": metadata.get("latency_ms"),
                         "timestamp": ts,
@@ -641,7 +657,7 @@ async def stream_incident_triage(
     pool: asyncpg.Pool,
     deps: AgentDependencies,
     *,
-    keepalive_seconds: float = 10.0,
+    keepalive_seconds: float = 15.0,
 ) -> AsyncIterator[dict[str, Any]]:
     """Yield live LangGraph SSE events or replay persisted events without holding DB locks."""
     if prep.mode == "replay":
