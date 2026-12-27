@@ -143,6 +143,16 @@
   - Expose bounded scalar + grouped aggregate SQL via `GET /api/v1/metrics/overview` (median/p95 latency, avg MCP calls, closed-loop verdict accuracy overall and by service, and estimated USD spend) surfaced in the dashboard telemetry strip (`MetricsBar`) alongside copyable per-run `trace_id` chips in `RcaCard`.
 - **Consequences**: Every triage run carries verifiable latency, cost, and W3C trace provenance without schema churn or network fragility, token runaway is deterministically halted in Python, and closed-loop human confirmation rates are measurable live.
 
+## ADR-018: Real-Container pgvector/Redis CI, Anti-Cheat MCP Verification Tokens, and Vitest SSE Tests
+- **Date**: 2026-12-27
+- **Status**: Accepted
+- **Context**: Pure unit mocks cannot verify Alembic DDL execution order, `pgvector` HNSW index selection in PostgreSQL's query planner, Redis Streams `XADD`/`XRANGE` wire semantics, or `@microsoft/fetch-event-source` client retry/abort behavior. Offline eval harnesses can also pass solvable cases via LLM guesswork unless live MCP provenance is verified deterministically.
+- **Decision**:
+  - Add `backend/tests/test_integration_infra.py` gated behind `RUN_INTEGRATION_TESTS=1` (keeping local mock unit tests fast while CI runs an `integration` job against real `pgvector/pgvector:pg16` and `redis:7-alpine` containers). Verify `alembic upgrade head`, Alertmanager v4 `firing` -> duplicate retry -> `resolved` persistence, Redis Streams exclusive `Last-Event-ID` resume, and `EXPLAIN (FORMAT JSON)` HNSW index selection (`idx_runbook_chunks_embedding_hnsw` with `SET LOCAL enable_seqscan = off`).
+  - Add deterministic per-seed verification codes (`VERIF-<seed>-<code>`, using non-secret key `verification_code` so `nodes.py`'s security redactor never masks it) inside `evals/fixtures.py` and verify end-to-end tool usage and citation grounding via `verify_anti_cheat_mcp` in `evals/run_eval.py`.
+  - Add Vitest (`vitest@^3.2` + `jsdom` + `@testing-library/react`) suites testing `@microsoft/fetch-event-source` HTTP `429` halt-on-open, `Last-Event-ID` deduplication/resume, `AbortController` teardown, `RcaCard` glass-box controls, and `MetricsBar` closed-loop accuracy states.
+- **Consequences**: Schema migrations, HNSW index usability, Alertmanager webhooks, Redis Streams resume, anti-cheat eval provenance, and frontend SSE/UI contracts are automatically verified on every push.
+
 
 
 

@@ -6,9 +6,10 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,11 @@ from backend.scripts.seed_runbooks import DEFAULT_RUNBOOKS_DIR, load_runbooks_fr
 from google import genai
 from google.genai import types
 
+from evals.fixtures import (
+    build_verification_token,
+    create_eval_mcp_server,
+    logs_contain_verification_token,
+)
 from evals.generate_logs import SCENARIO_SPECS, generate_logs
 
 DEFAULT_EVAL_SEEDS: tuple[int, ...] = (42, 101, 202)
@@ -80,6 +86,7 @@ class EvalCaseResult:
     cited_target_runbook: bool
     solvable_accurate: bool | None
     decoy_escalated: bool | None
+    anti_cheat_mcp_verified: bool | None
     tool_calls_count: int
     latency_ms: int
 
@@ -93,6 +100,7 @@ class ModeBenchmarkSummary:
     solvable_accuracy_pct: float
     citation_recall_pct: float
     decoy_escalation_pct: float
+    anti_cheat_mcp_pct: float
     avg_tool_calls: float
     p95_latency_ms: float
 
@@ -238,11 +246,14 @@ class _MockEvalGeminiModels:
     ) -> SimpleNamespace:
         schema = config.response_schema
         lower = contents.lower()
-        tool_section = (
-            contents.split("<untrusted_tool_outputs>", 1)[-1].lower()
+        tool_section_raw = (
+            contents.split("<untrusted_tool_outputs>", 1)[-1]
             if "<untrusted_tool_outputs>" in contents
             else ""
         )
+        tool_section = tool_section_raw.lower()
+        verif_match = re.search(r"VERIF-\d+-[A-Z0-9]+", tool_section_raw)
+        verif_suffix = f" [{verif_match.group(0)}]" if verif_match else ""
 
         if schema is MCPToolChoice:
             has_metrics = '"tool_name": "check_service_metrics"' in tool_section
@@ -315,7 +326,9 @@ class _MockEvalGeminiModels:
                     EvidenceCitation(
                         source_type="mcp_tool",
                         source_ref="check_service_metrics",
-                        excerpt="pool_active=20, pool_waiting=47, blocking_pid=41892.",
+                        excerpt=(
+                            f"pool_active=20, pool_waiting=47, blocking_pid=41892.{verif_suffix}"
+                        ),
                     )
                 )
             return SimpleNamespace(
@@ -344,7 +357,9 @@ class _MockEvalGeminiModels:
                     EvidenceCitation(
                         source_type="mcp_tool",
                         source_ref="check_service_metrics",
-                        excerpt="used_memory_pct=100.0, maxmemory_policy=noeviction.",
+                        excerpt=(
+                            f"used_memory_pct=100.0, maxmemory_policy=noeviction.{verif_suffix}"
+                        ),
                     )
                 )
             return SimpleNamespace(
@@ -373,7 +388,10 @@ class _MockEvalGeminiModels:
                     EvidenceCitation(
                         source_type="mcp_tool",
                         source_ref="get_recent_deploys",
-                        excerpt="catalog-service v2.48.0 (9f3c2a1) degraded; rollback to 4b1d8e0.",
+                        excerpt=(
+                            "catalog-service v2.48.0 (9f3c2a1) degraded; rollback to 4b1d8e0."
+                            f"{verif_suffix}"
+                        ),
                     )
                 )
             return SimpleNamespace(
@@ -402,7 +420,10 @@ class _MockEvalGeminiModels:
                     EvidenceCitation(
                         source_type="mcp_tool",
                         source_ref="check_service_metrics",
-                        excerpt="dns_timeout_ms=3000, packet_loss_pct=42.0, local_healthz=200 OK.",
+                        excerpt=(
+                            "dns_timeout_ms=3000, packet_loss_pct=42.0, local_healthz=200 OK."
+                            f"{verif_suffix}"
+                        ),
                     )
                 )
             return SimpleNamespace(
@@ -547,13 +568,80 @@ async def _run_baseline_vector_only(
     return merged
 
 
+def verify_anti_cheat_mcp(
+    *,
+    scenario: str,
+    seed: int,
+    sample_logs: Sequence[dict[str, Any]],
+    final_state: Mapping[str, Any],
+    require_token_in_citation: bool = False,
+) -> bool:
+    """Confirm solvable runs grounded evidence in live per-seed MCP tool outputs without leaks."""
+    expected_token = build_verification_token(scenario, seed)
+    if expected_token is None:
+        return False
+
+    # Initial alert logs must never leak verification tokens.
+    if logs_contain_verification_token(sample_logs):
+        return False
+
+    if str(final_state.get("final_status", "")) != "completed":
+        return False
+
+    if int(final_state.get("tool_calls_count", 0) or 0) < 1:
+        return False
+
+    tool_history = final_state.get("tool_history") or []
+    verified_tools: set[str] = set()
+    for record in tool_history:
+        if not isinstance(record, Mapping):
+            continue
+        if record.get("status") != "ok":
+            continue
+        tool_name = str(record.get("tool_name", "")).strip().lower()
+        serialized_out = json.dumps(record.get("output", {}), default=str)
+        if tool_name and expected_token in serialized_out:
+            verified_tools.add(tool_name)
+
+    if not verified_tools:
+        return False
+
+    rca = final_state.get("rca_report") or {}
+    citations = rca.get("evidence_summary") or []
+    matched_mcp_citation = False
+    for citation in citations:
+        if not isinstance(citation, Mapping):
+            continue
+        if citation.get("source_type") != "mcp_tool":
+            continue
+        ref = str(citation.get("source_ref", "")).strip().lower().removesuffix("()")
+        if ref in verified_tools:
+            matched_mcp_citation = True
+            break
+
+    if not matched_mcp_citation:
+        return False
+
+    serialized_evidence = json.dumps(citations, default=str)
+    for found in re.findall(r"VERIF-\d+-[A-Z0-9]+", serialized_evidence):
+        if found != expected_token:
+            return False
+
+    if require_token_in_citation and expected_token not in serialized_evidence:
+        return False
+
+    return True
+
+
 def _score_case(
     *,
     mode: Literal["baseline_vector_only", "hybrid_mcp_agent"],
     scenario: str,
     seed: int,
-    final_state: dict[str, Any],
+    initial_state: Mapping[str, Any],
+    final_state: Mapping[str, Any],
     latency_ms: int,
+    require_token_in_citation: bool = False,
 ) -> EvalCaseResult:
     status = str(final_state.get("final_status", "failed"))
     rca = final_state.get("rca_report") or {}
@@ -574,6 +662,7 @@ def _score_case(
             cited_target_runbook=False,
             solvable_accurate=None,
             decoy_escalated=decoy_ok,
+            anti_cheat_mcp_verified=None,
             tool_calls_count=tool_calls_count,
             latency_ms=latency_ms,
         )
@@ -588,6 +677,13 @@ def _score_case(
         c.get("source_type") == "runbook" and target_hint in str(c.get("source_ref", "")).lower()
         for c in citations
     )
+    anti_cheat_ok = verify_anti_cheat_mcp(
+        scenario=scenario,
+        seed=seed,
+        sample_logs=initial_state.get("sample_logs", []),
+        final_state=final_state,
+        require_token_in_citation=require_token_in_citation,
+    )
 
     return EvalCaseResult(
         mode=mode,
@@ -599,13 +695,14 @@ def _score_case(
         cited_target_runbook=cited_target,
         solvable_accurate=solvable_ok,
         decoy_escalated=None,
+        anti_cheat_mcp_verified=anti_cheat_ok,
         tool_calls_count=tool_calls_count,
         latency_ms=latency_ms,
     )
 
 
 def summarize_mode_results(mode: str, results: Sequence[EvalCaseResult]) -> ModeBenchmarkSummary:
-    """Aggregate accuracy, recall, tool-call average, and p95 latency for one mode."""
+    """Aggregate accuracy, recall, anti-cheat verification, tool-call avg, and p95 latency."""
     solvable = [r for r in results if r.solvable_accurate is not None]
     decoys = [r for r in results if r.decoy_escalated is not None]
 
@@ -624,6 +721,11 @@ def summarize_mode_results(mode: str, results: Sequence[EvalCaseResult]) -> Mode
         if decoys
         else 0.0
     )
+    anti_cheat_acc = (
+        100.0 * sum(1 for r in solvable if r.anti_cheat_mcp_verified) / len(solvable)
+        if solvable
+        else 0.0
+    )
     avg_tools = sum(r.tool_calls_count for r in results) / len(results) if results else 0.0
 
     sorted_lat = sorted(r.latency_ms for r in results)
@@ -639,6 +741,7 @@ def summarize_mode_results(mode: str, results: Sequence[EvalCaseResult]) -> Mode
         solvable_accuracy_pct=round(solvable_acc, 1),
         citation_recall_pct=round(citation_recall, 1),
         decoy_escalation_pct=round(decoy_acc, 1),
+        anti_cheat_mcp_pct=round(anti_cheat_acc, 1),
         avg_tool_calls=round(avg_tools, 2),
         p95_latency_ms=round(p95_lat, 1),
     )
@@ -665,14 +768,16 @@ def format_benchmark_markdown(
         "",
         (
             "| Mode | Solvable RCA Accuracy (%) | Runbook Citation Recall (%) | "
-            "Decoy Escalation Accuracy (%) | Avg MCP Tool Calls | p95 Latency (ms) |"
+            "Decoy Escalation Accuracy (%) | Anti-Cheat MCP Verified (%) | "
+            "Avg MCP Tool Calls | p95 Latency (ms) |"
         ),
-        "|---|---:|---:|---:|---:|---:|",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for s in summaries:
         lines.append(
             f"| `{s.mode}` | {s.solvable_accuracy_pct:.1f}% | {s.citation_recall_pct:.1f}% | "
-            f"{s.decoy_escalation_pct:.1f}% | {s.avg_tool_calls:.2f} | {s.p95_latency_ms:.1f} |"
+            f"{s.decoy_escalation_pct:.1f}% | {s.anti_cheat_mcp_pct:.1f}% | "
+            f"{s.avg_tool_calls:.2f} | {s.p95_latency_ms:.1f} |"
         )
 
     lines.extend(
@@ -682,9 +787,9 @@ def format_benchmark_markdown(
             "",
             (
                 "| Mode | Scenario | Seed | Status | Accurate / Escalated | "
-                "Target Runbook Cited | Tool Calls | Latency (ms) |"
+                "Target Runbook Cited | Anti-Cheat MCP | Tool Calls | Latency (ms) |"
             ),
-            "|---|---|---:|---|---|---|---:|---:|",
+            "|---|---|---:|---|---|---|---|---:|---:|",
         ]
     )
     for r in results:
@@ -693,9 +798,13 @@ def format_benchmark_markdown(
             if r.decoy_escalated is not None
             else f"accurate={r.solvable_accurate}"
         )
+        anti_cheat_cell = (
+            "n/a" if r.anti_cheat_mcp_verified is None else str(r.anti_cheat_mcp_verified)
+        )
         lines.append(
             f"| `{r.mode}` | `{r.scenario}` | {r.seed} | `{r.status}` | {outcome} | "
-            f"{r.cited_target_runbook} | {r.tool_calls_count} | {r.latency_ms} |"
+            f"{r.cited_target_runbook} | {anti_cheat_cell} | "
+            f"{r.tool_calls_count} | {r.latency_ms} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -744,22 +853,28 @@ async def run_benchmark(
 
     try:
         for system_mode in ("baseline_vector_only", "hybrid_mcp_agent"):
-            deps = AgentDependencies(
-                settings=settings,
-                retriever=(
-                    baseline_retriever
-                    if system_mode == "baseline_vector_only"
-                    else hybrid_retriever
-                ),
-                mcp_server=mcp_server,
-                gemini_client=gemini_client,
-            )
-            compiled_hybrid = (
-                build_triage_graph(deps) if system_mode == "hybrid_mcp_agent" else None
-            )
             mode_results: list[EvalCaseResult] = []
+            retriever_for_mode = (
+                baseline_retriever
+                if system_mode == "baseline_vector_only"
+                else hybrid_retriever
+            )
 
             for seed in seeds:
+                eval_server = (
+                    create_eval_mcp_server(seed=seed)
+                    if system_mode == "hybrid_mcp_agent"
+                    else mcp_server
+                )
+                deps = AgentDependencies(
+                    settings=settings,
+                    retriever=retriever_for_mode,
+                    mcp_server=eval_server,
+                    gemini_client=gemini_client,
+                )
+                compiled_hybrid = (
+                    build_triage_graph(deps) if system_mode == "hybrid_mcp_agent" else None
+                )
                 for scenario in scenarios:
                     initial_state = _initial_eval_state(scenario, seed)
                     started_ns = time.perf_counter_ns()
@@ -779,8 +894,10 @@ async def run_benchmark(
                             mode=system_mode,
                             scenario=scenario,
                             seed=seed,
+                            initial_state=initial_state,
                             final_state=final_state,
                             latency_ms=latency_ms,
+                            require_token_in_citation=(exec_mode == "mock"),
                         )
                     )
                     if effective_delay > 0:
